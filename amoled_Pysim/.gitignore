@@ -1,0 +1,11 @@
+﻿__pycache__/
+*.py[cod]
+*.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+*.gpx
+map_tiles/
+דרישות my_Garmin.pdf
+דרישות my_Garmin_v2.pdfcd

@@ -1,0 +1,13 @@
+﻿__pycache__/
+*.py[cod]
+*.class
+amoled_Pysim/.venv/
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+*.gpx
+amoled_Pysim/map_tiles/
+map_tiles/
+amoled_Pysim/דרישות my_Garmin.pdf
+amoled_Pysim/דרישות my_Garmin_v2.pdf
