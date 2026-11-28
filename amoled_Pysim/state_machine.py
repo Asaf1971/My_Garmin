@@ -19,7 +19,7 @@ class NavSubState(Enum):
 
 class NavigationStateMachine:
     """
-    מכונת מצבים נקייה עבור מחשבון הניווט (מופרדת משכבת הציור כדי להקל על התרגום ל-.ino).
+    מכונת מצבים נקייה ומוכנה לתרגום ל-.ino עבור מחשבון הניווט.
     """
 
     def __init__(self, boot_duration_sec: float = 1.0):
@@ -100,7 +100,6 @@ class NavigationStateMachine:
             SystemState.NAV_RECORDING: {
                 SystemState.MAIN_MENU,
                 SystemState.SETTINGS,
-                SystemState.FIRMWARE_UPDATE,
                 SystemState.LOW_POWER,
                 SystemState.ERROR,
             },
@@ -151,6 +150,45 @@ class NavigationStateMachine:
             if self.firmware_progress_pct < 100:
                 self.firmware_progress_pct = min(100, self.firmware_progress_pct + int(dt_sec * 35))
 
+    def handle_event(self, event_type: str, payload: dict | None = None) -> bool:
+        """ממשק אירועים דטרמיניסטי עבור תור הפקודות והסימולטור המודולרי."""
+        payload = payload or {}
+        if event_type == "TICK":
+            self.update(float(payload.get("dt_sec", 0.0)))
+            return True
+        if event_type == "TRANSITION":
+            target = payload.get("target_state")
+            if isinstance(target, str):
+                target = SystemState[target]
+            return self.transition_to(target, str(payload.get("reason", "")))
+        if event_type == "TOGGLE_RECORD":
+            self.toggle_record_or_pause(payload.get("point_idx"))
+            return True
+        if event_type == "STOP_RECORD":
+            self.stop_recording()
+            return True
+        if event_type == "GPS_FIX":
+            point_idx = payload.get("point_idx")
+            if point_idx is not None:
+                self.on_new_track_sample(int(point_idx))
+            return True
+        if event_type == "PAN":
+            self.apply_touch_pan(float(payload.get("dx_px", 0.0)), float(payload.get("dy_px", 0.0)))
+            return True
+        if event_type == "RECENTER":
+            self.recenter_map()
+            return True
+        if event_type == "CYCLE_BRIGHTNESS":
+            self.cycle_brightness()
+            return True
+        if event_type == "ERROR":
+            self.trigger_error(str(payload.get("message", "Critical Fault")))
+            return True
+        if event_type == "RECOVER":
+            self.recover_from_error()
+            return True
+        return False
+
     def toggle_record_or_pause(self, current_point_idx: int = None):
         if self.state != SystemState.NAV_RECORDING:
             return
@@ -188,9 +226,11 @@ class NavigationStateMachine:
         if self.state != SystemState.NAV_RECORDING:
             return
         self.pan_active = True
-        self.pan_offset_px = [float(self.pan_offset_px[0]) + float(dx_px), 
-        float(self.pan_offset_px[1]) + float(dy_px)]
-        
+        self.pan_offset_px = [
+            float(self.pan_offset_px[0]) + float(dx_px),
+            float(self.pan_offset_px[1]) + float(dy_px),
+        ]
+
     def recenter_map(self):
         if self.pan_active or self.pan_offset_px != [0.0, 0.0]:
             self.pan_active = False
