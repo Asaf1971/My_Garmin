@@ -1,9 +1,18 @@
 import unittest
+import importlib
+import sys
+import tempfile
+import types
+from pathlib import Path
+from unittest.mock import patch
 
 from amoled_Pysim.comm_and_io import (
     DeterministicCommandQueue,
+    GpxRecorder,
+    GpxTrackLoader,
     SimMessage,
     UdpGpsBridge,
+    load_track_points,
 )
 from amoled_Pysim.esp32_budget_sim import Esp32BudgetSimulator
 from amoled_Pysim.nav_core import RAMTileCache, meters_to_latlon, select_top5_tiles
@@ -23,6 +32,66 @@ class FakeUdpReceiver:
 
     def get_snapshot(self):
         return self.snapshot
+
+
+class FakePygameSurface:
+    def __init__(self, size, flags=0):
+        self.size = size
+        self.flags = flags
+        self.fills = []
+        self.blit_calls = []
+
+    def fill(self, color):
+        self.fills.append(color)
+
+    def blit(self, image, position):
+        self.blit_calls.append((image, position))
+
+
+class FakePygameFont:
+    def __init__(self):
+        self.render_calls = []
+
+    def render(self, text, antialias, color):
+        self.render_calls.append((text, antialias, color))
+        return text
+
+
+class FakePygameRect:
+    def __init__(self, x, y, width, height):
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.center = (x + width // 2, y + height // 2)
+
+    def collidepoint(self, point):
+        px, py = point
+        return self.x <= px <= self.x + self.width and self.y <= py <= self.y + self.height
+
+
+def fake_pygame_module():
+    pygame = types.ModuleType("pygame")
+    pygame.Surface = FakePygameSurface
+    pygame.SRCALPHA = 1
+    pygame.Rect = FakePygameRect
+    pygame.error = RuntimeError
+    pygame.image = types.SimpleNamespace(
+        load=lambda path: types.SimpleNamespace(convert=lambda: types.SimpleNamespace()),
+    )
+    pygame.draw = types.SimpleNamespace(
+        line=lambda *args, **kwargs: None,
+        rect=lambda *args, **kwargs: None,
+        polygon=lambda *args, **kwargs: None,
+        circle=lambda *args, **kwargs: None,
+    )
+    return pygame
+
+
+def import_sim_modular():
+    pygame = fake_pygame_module()
+    with patch.dict(sys.modules, {"pygame": pygame}):
+        return importlib.import_module("amoled_Pysim.sim_modular")
 
 
 class ModuleSmokeTests(unittest.TestCase):
@@ -81,6 +150,78 @@ class ModuleSmokeTests(unittest.TestCase):
         self.assertEqual(queue.pop_all(), [message])
         self.assertEqual(queue.pop_all(), [])
 
+    def test_command_queue_accepts_modular_sim_string_api(self):
+        queue = DeterministicCommandQueue()
+
+        self.assertTrue(queue.push("RECENTER", {}, timestamp_sec=3.25))
+
+        [message] = queue.pop_all()
+        self.assertEqual(message.msg_type, "RECENTER")
+        self.assertEqual(message.payload, {})
+        self.assertEqual(message.sim_time_s, 3.25)
+
+    def test_gpx_track_loader_and_function_load_track_shape(self):
+        gpx_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="test">
+  <trk><trkseg>
+    <trkpt lat="32.7023000" lon="34.9826000"><ele>133.5</ele><time>2026-11-28T05:03:06Z</time></trkpt>
+    <trkpt lat="32.7025000" lon="34.9825833"><ele>149.8</ele><time>2026-11-28T05:03:08Z</time></trkpt>
+  </trkseg></trk>
+</gpx>
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            gpx_path = Path(temp_dir) / "track.gpx"
+            gpx_path.write_text(gpx_xml, encoding="utf-8")
+
+            loader = GpxTrackLoader(gpx_path)
+            points = loader.load()
+
+            self.assertEqual(points, load_track_points(gpx_path))
+            self.assertIs(loader.points, points)
+            self.assertEqual(len(points), 2)
+            self.assertEqual(points[0]["lat"], 32.7023)
+            self.assertEqual(points[0]["lon"], 34.9826)
+            self.assertEqual(points[0]["ele"], 133.5)
+            self.assertGreaterEqual(points[1]["speed_mps"], 0.0)
+            self.assertGreaterEqual(points[1]["bearing_deg"], 0.0)
+            self.assertLess(points[1]["bearing_deg"], 360.0)
+
+    def test_gpx_track_loader_rejects_empty_track(self):
+        gpx_xml = """<?xml version="1.0"?>
+<gpx version="1.1"><trk><trkseg /></trk></gpx>
+"""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            gpx_path = Path(temp_dir) / "empty.gpx"
+            gpx_path.write_text(gpx_xml, encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                load_track_points(gpx_path)
+
+    def test_gpx_recorder_starts_records_pauses_and_closes(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            recorder = GpxRecorder(temp_dir)
+            path = recorder.start_new()
+
+            self.assertTrue(recorder.active)
+            recorder.record_point({
+                "lat": 32.7023,
+                "lon": 34.9826,
+                "ele": 133.5,
+                "time": None,
+            })
+            self.assertEqual(recorder.points_written, 1)
+            recorder.set_paused(True)
+            recorder.record_point({
+                "lat": 32.7025,
+                "lon": 34.98258,
+            })
+            self.assertEqual(recorder.points_written, 1)
+
+            recorder.close()
+            self.assertFalse(recorder.active)
+            self.assertTrue(path.exists())
+            self.assertIn("<trkpt", path.read_text(encoding="utf-8"))
+
     def test_udp_gps_bridge_forwards_each_new_sequence_once(self):
         point = {"lat": 31.0, "lon": 35.0}
         receiver = FakeUdpReceiver({
@@ -108,6 +249,43 @@ class ModuleSmokeTests(unittest.TestCase):
             {"point": point, "seq": 4, "age_sec": 0.25},
         )
         self.assertEqual(message.sim_time_s, 12.0)
+
+    def test_sim_modular_imports_with_expected_screen_and_zoom_defaults(self):
+        sim = import_sim_modular()
+
+        self.assertEqual(sim.SCREEN_W, 368)
+        self.assertEqual(sim.SCREEN_H, 448)
+        self.assertEqual(sim.SIM_TO_OSM_ZOOM, [11, 12, 13, 14, 15, 16])
+        self.assertEqual(sim.TICK_SECONDS, 1.0)
+        self.assertTrue(callable(sim.main))
+
+    def test_sim_tile_store_creates_labelled_tile_and_missing_osm_placeholder(self):
+        sim = import_sim_modular()
+        font = FakePygameFont()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            store = sim.PygameTileStore(font, Path(temp_dir), 31.0, 35.0)
+            tile = store.load_sim_tile(4, 3, -2)
+
+            self.assertIsInstance(tile, FakePygameSurface)
+            self.assertEqual(tile.size, (sim.TILE_PX, sim.TILE_PX))
+            self.assertIn("Z15 [3,-2]", font.render_calls[0][0])
+            self.assertIsNone(store.load_osm_tile(15, 123, 456))
+            self.assertIn((15, 123, 456), store._osm_cache)
+
+    def test_sim_modular_brightness_overlay_respects_limits(self):
+        sim = import_sim_modular()
+        screen = FakePygameSurface((sim.SCREEN_W, sim.SCREEN_H))
+
+        sim.apply_brightness_overlay(screen, 100)
+        self.assertEqual(screen.blit_calls, [])
+
+        sim.apply_brightness_overlay(screen, 50)
+        self.assertEqual(len(screen.blit_calls), 1)
+        overlay, position = screen.blit_calls[0]
+        self.assertIsInstance(overlay, FakePygameSurface)
+        self.assertEqual(position, (0, 0))
+        self.assertEqual(overlay.fills, [(0, 0, 0, 108)])
 
     def test_budget_simulator_reports_overruns_and_limits(self):
         simulator = Esp32BudgetSimulator(
