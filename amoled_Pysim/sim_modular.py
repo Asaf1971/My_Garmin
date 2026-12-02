@@ -1,5 +1,6 @@
 from pathlib import Path
 import math
+import time
 import pygame
 
 try:
@@ -147,7 +148,13 @@ def main():
     udp_bridge = comm_and_io.UdpGpsBridge(gps_rx, cmd_queue)
     udp_bridge.start()
 
-    budget_sim = esp32_budget_sim.Esp32BudgetSimulator(tick_budget_ms=33.0)
+    budget_log_path = base_dir / "logs" / "sim_budget.csv"
+    budget_sim = esp32_budget_sim.Esp32BudgetSimulator(
+    tick_budget_ms=33.0,
+    csv_log_path=budget_log_path,
+    flush_every=25,
+    )
+    #budget_sim = esp32_budget_sim.Esp32BudgetSimulator(tick_budget_ms=33.0)
     last_budget_report = None
 
     pygame.init()
@@ -231,6 +238,12 @@ def main():
         cmd_queue.push("RECENTER", {}, timestamp_sec=sim_time_sec)
 
     def sync_gpx_recorder_with_fsm(current_pt: dict | None = None):
+        """
+        Synchronizes the GPX recorder state with the navigation state machine.
+
+        Args:
+            current_pt (dict | None): The current GPS point to potentially record.
+        """
         nonlocal last_tracked_substate, last_recorded_sample_key
         sub = fsm.nav_substate
         if sub != last_tracked_substate:
@@ -645,6 +658,10 @@ def main():
                                 scaled = pygame.transform.smoothscale(raw_img, (rect_w, rect_h))
                                 world_surf.blit(scaled, (x1, y1))
                 else:
+                    #start measuring tile shift time
+                    t_shift_start = time.perf_counter()
+                    #tile_geom_list = []
+                    
                     for (_, tx, ty), tile_surf in ram_cache.tiles.items():
                         x_min_m, x_max_m, y_min_m, y_max_m = nav_core.tile_bounds_meters(tx, ty, tile_size_m)
                         lat_top, lon_left = nav_core.meters_to_latlon(lat0, lon0, x_min_m, y_max_m)
@@ -652,14 +669,37 @@ def main():
 
                         dx_left, dy_top = nav_core.offset_meters(look_lat, look_lon, lat_top, lon_left)
                         dx_right, dy_bot = nav_core.offset_meters(look_lat, look_lon, lat_bot, lon_right)
-
+                        #tile_geom_list.append((tx, ty, tile_surf, dx_left, dy_top, dx_right, dy_bot))
                         x1 = int(round(w_cx + dx_left * px_per_m))
                         y1 = int(round(w_cy - dy_top * px_per_m))
                         x2 = int(round(w_cx + dx_right * px_per_m))
                         y2 = int(round(w_cy - dy_bot * px_per_m))
-
-                        scaled = pygame.transform.scale(tile_surf, (max(1, (x2 - x1) + 1), max(1, (y2 - y1) + 1)))
-                        world_surf.blit(scaled, (x1, y1))
+                    
+                    tile_shift_ms = (time.perf_counter() - t_shift_start) * 1000.0
+                    compute_ms_accum += tile_shift_ms
+                    # end measuring tile shift time
+                                       
+                    prep_angle = active_map_angle if heading_up else 0.0
+                    _ = math.cos(math.radians(prep_angle))
+                    _ = math.sin(math.radians(prep_angle))
+                    
+                    #start measuring tile rotation calculation time
+                    t_rot_prep_start = time.perf_counter()
+                    if heading_up:
+                        _ = nav_core.rotate_screen_around_point(
+                            CENTER_X + (curr["lon"] - look_lon) * 0.0,
+                            CENTER_Y,
+                            CENTER_X,
+                            CENTER_Y,
+                            prep_angle,
+                        )
+                    rot_prep_ms = (time.perf_counter() - t_rot_prep_start) * 1000.0
+                    compute_ms_accum += rot_prep_ms
+                    #end measuring tile rotation calculation time
+                    
+                    scaled = pygame.transform.scale(tile_surf, (max(1, (x2 - x1) + 1), max(1, (y2 - y1) + 1)))
+                    world_surf.blit(scaled, (x1, y1))
+                                                         
 
                 if heading_up:
                     rotated_world = pygame.transform.rotate(world_surf, active_map_angle)
@@ -760,6 +800,15 @@ def main():
                 draw_button(screen, btn_nav_menu, "MENU [ESC]", small_font, (38, 50, 68))
 
             # 6. הערכת תקציב חומרה לכל טיק
+            substep_measured_ms = {
+                "udp_poll": bridge_io_ms,
+                "nav_calc": nav_calc_ms if "nav_calc_ms" in locals() else 0.0,
+                "cache_update": (cache_ms if "cache_ms" in locals() else 0.0)
+                + (tile_shift_ms if "tile_shift_ms" in locals() else 0.0)
+                + (rot_prep_ms if "rot_prep_ms" in locals() else 0.0),
+                "gpx_sync": gpx_io_ms + (tick_gpx_ms if "tick_gpx_ms" in locals() else 0.0),
+                "render": 0.0,
+            }
             last_budget_report = budget_sim.evaluate_tick(
                 compute_ms=compute_ms_accum,
                 io_ms=io_ms_accum,
@@ -768,6 +817,12 @@ def main():
                 recorded_points_len=fsm.recorded_points_count,
                 queue_len=len(cmd_queue),
                 max_queue_len=cmd_queue.max_queue_len,
+                substep_measured_ms=substep_measured_ms,
+                elapsed_sim_s=sim_time_sec,
+                state=fsm.state.name if hasattr(fsm.state, "name") else str(fsm.state),
+                sub_state=fsm.nav_substate.name
+                if hasattr(fsm, "nav_substate") and fsm.nav_substate is not None
+                else "",
             )
             if last_budget_report.warnings:
                 print(f"[ESP32-BUDGET] {', '.join(last_budget_report.warnings)}")
@@ -775,6 +830,7 @@ def main():
             apply_brightness_overlay(screen, fsm.brightness_pct)
             pygame.display.flip()
     finally:
+        budget_sim.close(print_summary=True)
         gpx_recorder.close()
         gps_rx.stop()
         pygame.quit()

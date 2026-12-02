@@ -3,6 +3,7 @@ import importlib
 import sys
 import tempfile
 import types
+import csv
 from pathlib import Path
 from unittest.mock import patch
 
@@ -326,6 +327,169 @@ class ModuleSmokeTests(unittest.TestCase):
         self.assertEqual(result, "smoke test")
         self.assertGreaterEqual(elapsed_ms, 0.0)
 
+    def test_budget_substep_estimates_separate_io_and_compute_scales(self):
+        simulator = Esp32BudgetSimulator(
+            tick_budget_ms=33.0,
+            compute_scale=8.0,
+            io_scale=12.0,
+        )
+
+        estimate = simulator.estimate_substep_esp32_ms({
+            "udp_poll": 0.5,
+            "nav_calc": 1.0,
+            "cache_update": 0.25,
+            "gpx_sync": 1.0,
+            "render": 0.5,
+            "unknown": 100.0,
+        })
+
+        self.assertEqual(estimate["udp_poll"], 6.0)
+        self.assertEqual(estimate["nav_calc"], 8.0)
+        self.assertEqual(estimate["cache_update"], 3.0)
+        self.assertEqual(estimate["gpx_sync"], 12.0)
+        self.assertEqual(estimate["render"], 4.0)
+        self.assertNotIn("unknown", estimate)
+        self.assertEqual(
+            simulator.estimate_substep_esp32_ms({
+                "udp_poll": -2.0,
+                "nav_calc": -1.0,
+            })["udp_poll"],
+            0.0,
+        )
+
+    def test_budget_substep_evaluation_and_summary_aggregate_metrics(self):
+        simulator = Esp32BudgetSimulator(
+            tick_budget_ms=20.0,
+            compute_scale=8.0,
+            io_scale=12.0,
+            max_recorded_points=10,
+        )
+
+        first = simulator.evaluate_tick(
+            compute_ms=1.0,
+            io_ms=1.0,
+            cache_len=1,
+            max_cache_tiles=2,
+            recorded_points_len=3,
+            queue_len=1,
+            max_queue_len=2,
+            substep_measured_ms={
+                "udp_poll": 0.5,
+                "nav_calc": 1.0,
+                "render": 0.5,
+            },
+            cache_hits=2,
+            cache_misses=1,
+            tiles_loaded=2,
+            tiles_evicted=1,
+        )
+        second = simulator.evaluate_tick(
+            compute_ms=2.0,
+            io_ms=2.0,
+            cache_len=4,
+            max_cache_tiles=3,
+            recorded_points_len=12,
+            queue_len=5,
+            max_queue_len=4,
+            substep_measured_ms={
+                "udp_poll": 1.0,
+                "nav_calc": 2.0,
+                "render": 1.0,
+            },
+            cache_hits=0,
+            cache_misses=2,
+            tiles_loaded=3,
+            tiles_evicted=2,
+        )
+
+        self.assertEqual(first.estimated_esp32_ms, 18.0)
+        self.assertFalse(first.over_budget)
+        self.assertEqual(second.estimated_esp32_ms, 36.0)
+        self.assertTrue(second.over_budget)
+        self.assertEqual(
+            first.substep_esp32_ms,
+            {
+                "udp_poll": 6.0,
+                "nav_calc": 8.0,
+                "cache_update": 0.0,
+                "gpx_sync": 0.0,
+                "render": 4.0,
+            },
+        )
+
+        summary = simulator.build_summary()
+        self.assertEqual(summary.total_ticks, 2)
+        self.assertEqual(summary.over_budget_ticks, 1)
+        self.assertEqual(summary.over_budget_pct, 50.0)
+        self.assertEqual(summary.avg_esp32_ms, 27.0)
+        self.assertEqual(summary.max_esp32_ms, 36.0)
+        self.assertEqual(summary.total_cache_hits, 2)
+        self.assertEqual(summary.total_cache_misses, 3)
+        self.assertAlmostEqual(summary.cache_hit_rate_pct, 40.0)
+        self.assertEqual(summary.total_tiles_loaded, 5)
+        self.assertEqual(summary.total_tiles_evicted, 3)
+        self.assertEqual(summary.total_warnings, 4)
+        self.assertIn("ticks=2", summary.format_text())
+        self.assertIn("Avg Substeps (ESP32 est)", summary.format_text())
+
+    def test_empty_budget_summary_and_csv_row_output(self):
+        empty = Esp32BudgetSimulator()
+        summary = empty.build_summary()
+        self.assertEqual(summary.total_ticks, 0)
+        self.assertEqual(summary.avg_esp32_ms, 0.0)
+        self.assertEqual(summary.cache_hit_rate_pct, 0.0)
+        empty.close()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            csv_path = Path(temp_dir) / "budget.csv"
+            with Esp32BudgetSimulator(
+                tick_budget_ms=25.0,
+                compute_scale=2.0,
+                io_scale=3.0,
+                csv_log_path=csv_path,
+                flush_every=1,
+            ) as simulator:
+                report = simulator.evaluate_tick(
+                    compute_ms=4.0,
+                    io_ms=1.0,
+                    cache_len=1,
+                    max_cache_tiles=2,
+                    recorded_points_len=2,
+                    queue_len=1,
+                    max_queue_len=2,
+                    substep_measured_ms={
+                        "udp_poll": 1.0,
+                        "nav_calc": 2.0,
+                        "render": 1.0,
+                    },
+                    tick=7,
+                    elapsed_sim_s=6.25,
+                    state="NAV_RECORDING",
+                    sub_state="RECORDING",
+                    cache_hits=3,
+                    cache_misses=1,
+                    tiles_loaded=2,
+                    tiles_evicted=0,
+                )
+
+            with csv_path.open("r", newline="", encoding="utf-8") as csv_file:
+                rows = list(csv.DictReader(csv_file))
+
+            self.assertEqual(len(rows), 1)
+            row = rows[0]
+            self.assertEqual(row["tick"], "7")
+            self.assertEqual(row["elapsed_sim_s"], "6.250")
+            self.assertEqual(row["state"], "NAV_RECORDING")
+            self.assertEqual(row["sub_state"], "RECORDING")
+            self.assertEqual(row["udp_poll_ms"], "3.000")
+            self.assertEqual(row["nav_calc_ms"], "4.000")
+            self.assertEqual(row["render_ms"], "2.000")
+            self.assertEqual(row["estimated_esp32_ms"], "9.000")
+            self.assertEqual(row["slack_ms"], "16.000")
+            self.assertEqual(row["over_budget"], "0")
+            self.assertEqual(row["cache_hits"], "3")
+            self.assertEqual(row["cache_misses"], "1")
+            self.assertFalse(report.over_budget)
 
 if __name__ == "__main__":
     unittest.main()
