@@ -2,7 +2,151 @@ from dataclasses import dataclass, field
 import csv
 from pathlib import Path
 import time
+import math
 from typing import TextIO
+try:
+    from .comm_and_io import SimMessage, DeterministicCommandQueue
+except ImportError:
+    from comm_and_io import SimMessage, DeterministicCommandQueue
+
+@dataclass
+class BatteryReading:
+    voltage_v: float
+    #battery_pct: float
+    charger_connected: bool
+    brightness_norm: float
+    tau_discharge_s: float
+
+
+class BatteryIoAdapter:
+    """
+    קריאת מתח סוללה מדומה (2.0V..24.0V -> 0..100%) וקריאת מצב מטען מחובר (ON/OFF)
+    ב-comm_and_io.py. לוגיקת הכניסה והיציאה מ-LOW_POWER יושבת ב-NavigationStateMachine.
+    """
+
+    V_MIN: float = 2.0
+    V_MAX: float = 24.0
+    TAU_MAX_BRIGHT_S: float = 30  # בהירות מקסימלית (1.0)
+    TAU_MIN_BRIGHT_S: float = 100.0  # בהירות מינימלית (0.0)
+
+    def __init__(
+        self,
+        initial_voltage_v: float = 24.0,
+        brightness_pct: int = 100,
+        charger_connected: bool = False,
+        tau_charge: float = 1.0,
+        command_queue: DeterministicCommandQueue | None = None,
+    ) -> None:
+        self.tau_charge = float(tau_charge)
+        self.command_queue = command_queue
+        self.charger_connected = bool(charger_connected)
+        self.brightness_norm = self._pct_to_norm(brightness_pct)
+
+        self.voltage_v = self._clamp_voltage(initial_voltage_v)
+        self._segment_start_v = self.voltage_v
+        self._segment_elapsed_s = 0.0
+        self._last_tau_s = self._calc_tau_s(self.brightness_norm)
+        self._last_charger_state = self.charger_connected
+
+    @classmethod
+    def _clamp_voltage(cls, v: float) -> float:
+        return max(cls.V_MIN, min(cls.V_MAX, float(v)))
+
+    @classmethod
+    def _pct_to_norm(cls, brightness_pct: float) -> float:
+        return max(0.0, min(1.0, float(brightness_pct) / 100.0))
+
+    @classmethod
+    def _calc_tau_s(cls, brightness_norm: float) -> float:
+        b = max(0.0, min(1.0, float(brightness_norm)))
+        return cls.TAU_MIN_BRIGHT_S + b * (cls.TAU_MAX_BRIGHT_S - cls.TAU_MIN_BRIGHT_S)
+
+    def _reset_segment(self) -> None:
+        self._segment_start_v = self.voltage_v
+        self._segment_elapsed_s = 0.0
+        self._last_tau_s = self._calc_tau_s(self.brightness_norm)
+
+    def set_charger_connected(self, connected: bool) -> bool:
+        """מעדכן את מצב המטען במודל המתח ומאפס מקטע חישוב בעת שינוי."""
+        new_state = bool(connected)
+        changed = new_state != self.charger_connected
+        if changed:
+            self.charger_connected = new_state
+            self._last_charger_state = new_state
+            self._reset_segment()
+        return changed
+
+    def read_voltage(self) -> float:
+        """קריאת מתח הסוללה הנוכחי בוולטים (מוגבל ל-[V_MIN, V_MAX])."""
+        return self.voltage_v
+
+    def set_brightness_pct(self, brightness_pct: int) -> None:
+        """מעדכן את רמת הבהירות שמשפיעה על tau בפריקה."""
+        norm = self._pct_to_norm(brightness_pct)
+        if abs(norm - self.brightness_norm) > 1e-9:
+            self.brightness_norm = norm
+            self._reset_segment()
+
+    def apply_external_inputs(
+        self,
+        charger_connected: bool | None = None,
+        brightness_pct: int | None = None,
+        sim_time_s: float = 0.0,
+    ) -> None:
+        if brightness_pct is not None:
+            self.set_brightness_pct(brightness_pct)
+        if charger_connected is not None:
+            self.set_charger_connected(bool(charger_connected))
+
+    def step_and_read(
+        self,
+        dt_s: float,
+        brightness_pct: int | None = None,
+        charger_connected: bool | None = None,
+        sim_time_s: float = 0.0,
+    ) -> BatteryReading:
+        """מקדם את המתח ב-dt_s שניות לפי מצב מטען ובהירות ומחזיר BatteryReading."""
+        self.apply_external_inputs(
+            charger_connected=charger_connected,
+            brightness_pct=brightness_pct,
+            sim_time_s=sim_time_s,
+        )
+
+        if self.charger_connected != self._last_charger_state:
+            self._last_charger_state = self.charger_connected
+            self._reset_segment()
+
+        dt = max(0.0, float(dt_s))
+        if dt > 0.0:
+            self._segment_elapsed_s += dt
+            a0 = self._clamp_voltage(self._segment_start_v)
+            if self.charger_connected:
+                a100 = self.V_MAX
+                denom_a0 = max(self.V_MIN, a0)
+                tau_charge_eff = max(1e-6, (a100 / denom_a0) * self.tau_charge)
+                v_next = a0 + (a100 - a0) * (
+                    1.0 - math.exp(-self._segment_elapsed_s / tau_charge_eff)
+                )
+            else:
+                tau_s = self._calc_tau_s(self.brightness_norm)
+                if abs(tau_s - self._last_tau_s) > 1e-9:
+                    self._segment_start_v = self.voltage_v
+                    self._segment_elapsed_s = dt
+                    self._last_tau_s = tau_s
+                    a0 = self._clamp_voltage(self._segment_start_v)
+                v_next = a0 * math.exp(-self._segment_elapsed_s / tau_s)
+
+            self.voltage_v = self._clamp_voltage(v_next)
+
+        return BatteryReading(
+            voltage_v=self.voltage_v,
+            #battery_pct=0.0,
+            charger_connected=self.charger_connected,
+            brightness_norm=self.brightness_norm,
+            tau_discharge_s=self._calc_tau_s(self.brightness_norm),
+        )
+
+
 
 
 SUBSTEP_KEYS: tuple[str, ...] = (

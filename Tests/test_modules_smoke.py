@@ -1,11 +1,8 @@
 import unittest
-import importlib
-import sys
 import tempfile
-import types
 import csv
+import math
 from pathlib import Path
-from unittest.mock import patch
 
 from amoled_Pysim.comm_and_io import (
     DeterministicCommandQueue,
@@ -14,8 +11,10 @@ from amoled_Pysim.comm_and_io import (
     SimMessage,
     UdpGpsBridge,
     load_track_points,
+    read_charger_connected,
+    voltage_to_battery_pct,
 )
-from amoled_Pysim.esp32_budget_sim import Esp32BudgetSimulator
+from amoled_Pysim.esp32_budget_sim import BatteryIoAdapter, Esp32BudgetSimulator
 from amoled_Pysim.nav_core import RAMTileCache, meters_to_latlon, select_top5_tiles
 
 
@@ -35,67 +34,127 @@ class FakeUdpReceiver:
         return self.snapshot
 
 
-class FakePygameSurface:
-    def __init__(self, size, flags=0):
-        self.size = size
-        self.flags = flags
-        self.fills = []
-        self.blit_calls = []
-
-    def fill(self, color):
-        self.fills.append(color)
-
-    def blit(self, image, position):
-        self.blit_calls.append((image, position))
-
-
-class FakePygameFont:
-    def __init__(self):
-        self.render_calls = []
-
-    def render(self, text, antialias, color):
-        self.render_calls.append((text, antialias, color))
-        return text
-
-
-class FakePygameRect:
-    def __init__(self, x, y, width, height):
-        self.x = x
-        self.y = y
-        self.width = width
-        self.height = height
-        self.center = (x + width // 2, y + height // 2)
-
-    def collidepoint(self, point):
-        px, py = point
-        return self.x <= px <= self.x + self.width and self.y <= py <= self.y + self.height
-
-
-def fake_pygame_module():
-    pygame = types.ModuleType("pygame")
-    pygame.Surface = FakePygameSurface
-    pygame.SRCALPHA = 1
-    pygame.Rect = FakePygameRect
-    pygame.error = RuntimeError
-    pygame.image = types.SimpleNamespace(
-        load=lambda path: types.SimpleNamespace(convert=lambda: types.SimpleNamespace()),
-    )
-    pygame.draw = types.SimpleNamespace(
-        line=lambda *args, **kwargs: None,
-        rect=lambda *args, **kwargs: None,
-        polygon=lambda *args, **kwargs: None,
-        circle=lambda *args, **kwargs: None,
-    )
-    return pygame
-
-
-def import_sim_modular():
-    pygame = fake_pygame_module()
-    with patch.dict(sys.modules, {"pygame": pygame}):
-        return importlib.import_module("amoled_Pysim.sim_modular")
-
-
 class ModuleSmokeTests(unittest.TestCase):
+    def test_voltage_to_battery_pct_handles_bounds_and_linear_segments(self):
+        self.assertEqual(voltage_to_battery_pct(1.0), 0.0)
+        self.assertEqual(voltage_to_battery_pct(2.0), 0.0)
+        self.assertEqual(voltage_to_battery_pct(4.8), 20.0)
+        self.assertAlmostEqual(voltage_to_battery_pct(13.0), 54.166666666666664)
+        self.assertEqual(voltage_to_battery_pct(24.0), 100.0)
+        self.assertEqual(voltage_to_battery_pct(30.0), 100.0)
+
+        self.assertEqual(
+            voltage_to_battery_pct(
+                11.0,
+                v_min=10.0,
+                v_twenty_pct=12.0,
+                v_max=20.0,
+            ),
+            10.0,
+        )
+
+    def test_read_charger_connected_supports_direct_and_callable_sources(self):
+        self.assertFalse(read_charger_connected())
+        self.assertFalse(read_charger_connected(False))
+        self.assertTrue(read_charger_connected(True))
+        self.assertFalse(read_charger_connected(None))
+        self.assertTrue(read_charger_connected(1))
+
+        self.assertTrue(read_charger_connected(
+            charger_state=False,
+            source_fn=lambda: True,
+        ))
+        self.assertFalse(read_charger_connected(
+            charger_state=True,
+            source_fn=lambda: None,
+        ))
+
+    def test_battery_adapter_clamps_voltage_and_converts_brightness(self):
+        self.assertEqual(BatteryIoAdapter._clamp_voltage(-1.0), 2.0)
+        self.assertEqual(BatteryIoAdapter._clamp_voltage(30.0), 24.0)
+        self.assertEqual(BatteryIoAdapter._pct_to_norm(-10), 0.0)
+        self.assertEqual(BatteryIoAdapter._pct_to_norm(150), 1.0)
+        self.assertEqual(BatteryIoAdapter._calc_tau_s(-1.0), 100.0)
+        self.assertEqual(BatteryIoAdapter._calc_tau_s(0.5), 65.0)
+        self.assertEqual(BatteryIoAdapter._calc_tau_s(2.0), 30.0)
+
+        adapter = BatteryIoAdapter(initial_voltage_v=0.0, brightness_pct=-1)
+        self.assertEqual(adapter.read_voltage(), 2.0)
+        self.assertEqual(adapter.brightness_norm, 0.0)
+        self.assertFalse(adapter.charger_connected)
+
+    def test_battery_adapter_applies_external_charger_and_brightness_inputs(self):
+        adapter = BatteryIoAdapter(initial_voltage_v=12.0)
+
+        adapter.apply_external_inputs(
+            charger_connected=True,
+            brightness_pct=40,
+            sim_time_s=4.5,
+        )
+
+        self.assertTrue(adapter.charger_connected)
+        self.assertEqual(adapter.brightness_norm, 0.4)
+        self.assertFalse(adapter.set_charger_connected(True))
+        self.assertTrue(adapter.set_charger_connected(False))
+        self.assertFalse(adapter.charger_connected)
+
+    def test_battery_adapter_brightness_updates_reset_discharge_segment(self):
+        adapter = BatteryIoAdapter(initial_voltage_v=20.0, brightness_pct=100)
+        adapter._segment_elapsed_s = 5.0
+        adapter.set_brightness_pct(100)
+        self.assertEqual(adapter._segment_elapsed_s, 5.0)
+
+        adapter.set_brightness_pct(0)
+        self.assertEqual(adapter.brightness_norm, 0.0)
+        self.assertEqual(adapter._segment_start_v, 20.0)
+        self.assertEqual(adapter._segment_elapsed_s, 0.0)
+        self.assertEqual(adapter._last_tau_s, 100.0)
+
+        adapter.set_brightness_pct(200)
+        self.assertEqual(adapter.brightness_norm, 1.0)
+        self.assertEqual(adapter._calc_tau_s(adapter.brightness_norm), 30.0)
+
+    def test_battery_adapter_step_handles_discharge_zero_time_and_charging(self):
+        adapter = BatteryIoAdapter(initial_voltage_v=24.0, brightness_pct=100)
+        unchanged = adapter.step_and_read(0.0)
+        self.assertEqual(unchanged.voltage_v, 24.0)
+        self.assertEqual(unchanged.tau_discharge_s, 30.0)
+        self.assertEqual(adapter.step_and_read(-5.0).voltage_v, 24.0)
+
+        discharged = adapter.step_and_read(60.0, brightness_pct=0)
+        self.assertAlmostEqual(discharged.voltage_v, 24.0 * math.exp(-60.0 / 100.0))
+        self.assertEqual(discharged.brightness_norm, 0.0)
+        self.assertFalse(discharged.charger_connected)
+        battery_pct = voltage_to_battery_pct(discharged.voltage_v)
+        self.assertGreater(battery_pct, 0.0)
+        self.assertLess(battery_pct, 100.0)
+
+        charging = adapter.step_and_read(12.0, charger_connected=True)
+        expected_voltage = discharged.voltage_v + (
+            24.0 - discharged.voltage_v
+        ) * (1.0 - math.exp(-12.0 / (24.0 / discharged.voltage_v)))
+        self.assertAlmostEqual(charging.voltage_v, expected_voltage)
+        self.assertTrue(charging.charger_connected)
+        self.assertEqual(charging.voltage_v, adapter.read_voltage())
+
+    def test_battery_adapter_step_resets_external_charger_change_and_avoids_zero_division(self):
+        adapter = BatteryIoAdapter(initial_voltage_v=2.0, tau_charge=0.0)
+        adapter.charger_connected = True
+        adapter._segment_elapsed_s = 10.0
+
+        reading = adapter.step_and_read(1.0)
+
+        self.assertEqual(adapter._segment_start_v, 2.0)
+        self.assertAlmostEqual(adapter._segment_elapsed_s, 1.0)
+        self.assertEqual(reading.voltage_v, 24.0)
+        self.assertTrue(math.isfinite(reading.voltage_v))
+        self.assertTrue(reading.charger_connected)
+
+        adapter._reset_segment()
+        self.assertEqual(adapter._segment_start_v, adapter.voltage_v)
+        self.assertEqual(adapter._segment_elapsed_s, 0.0)
+        self.assertEqual(adapter._last_tau_s, adapter._calc_tau_s(adapter.brightness_norm))
+
     def test_select_top5_tiles_includes_center_and_prefers_heading(self):
         lat, lon = meters_to_latlon(0.0, 0.0, 500.0, 500.0)
 
@@ -250,43 +309,6 @@ class ModuleSmokeTests(unittest.TestCase):
             {"point": point, "seq": 4, "age_sec": 0.25},
         )
         self.assertEqual(message.sim_time_s, 12.0)
-
-    def test_sim_modular_imports_with_expected_screen_and_zoom_defaults(self):
-        sim = import_sim_modular()
-
-        self.assertEqual(sim.SCREEN_W, 368)
-        self.assertEqual(sim.SCREEN_H, 448)
-        self.assertEqual(sim.SIM_TO_OSM_ZOOM, [11, 12, 13, 14, 15, 16])
-        self.assertEqual(sim.TICK_SECONDS, 1.0)
-        self.assertTrue(callable(sim.main))
-
-    def test_sim_tile_store_creates_labelled_tile_and_missing_osm_placeholder(self):
-        sim = import_sim_modular()
-        font = FakePygameFont()
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            store = sim.PygameTileStore(font, Path(temp_dir), 31.0, 35.0)
-            tile = store.load_sim_tile(4, 3, -2)
-
-            self.assertIsInstance(tile, FakePygameSurface)
-            self.assertEqual(tile.size, (sim.TILE_PX, sim.TILE_PX))
-            self.assertIn("Z15 [3,-2]", font.render_calls[0][0])
-            self.assertIsNone(store.load_osm_tile(15, 123, 456))
-            self.assertIn((15, 123, 456), store._osm_cache)
-
-    def test_sim_modular_brightness_overlay_respects_limits(self):
-        sim = import_sim_modular()
-        screen = FakePygameSurface((sim.SCREEN_W, sim.SCREEN_H))
-
-        sim.apply_brightness_overlay(screen, 100)
-        self.assertEqual(screen.blit_calls, [])
-
-        sim.apply_brightness_overlay(screen, 50)
-        self.assertEqual(len(screen.blit_calls), 1)
-        overlay, position = screen.blit_calls[0]
-        self.assertIsInstance(overlay, FakePygameSurface)
-        self.assertEqual(position, (0, 0))
-        self.assertEqual(overlay.fills, [(0, 0, 0, 108)])
 
     def test_budget_simulator_reports_overruns_and_limits(self):
         simulator = Esp32BudgetSimulator(

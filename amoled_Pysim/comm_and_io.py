@@ -9,7 +9,6 @@ import xml.sax.saxutils as saxutils
 import gpxpy
 from geopy.distance import geodesic
 
-
 @dataclass
 class SimMessage:
     msg_type: str
@@ -267,6 +266,39 @@ class GpxTrackLoader:
 def load_track_points(gpx_path: Path | str) -> list[dict]:
     return GpxTrackLoader(gpx_path).load()
 
+
+#adding the voltage "reading"and conversion to battery percentage without any state logic or battery model.
+def voltage_to_battery_pct(
+    voltage_v: float,
+    v_min: float = 2.0,
+    v_twenty_pct: float = 4.8,
+    v_max: float = 24.0,
+) -> float:
+    """
+    ממיר מתח סוללה (V) לאחוז סוללה (0..100%) ללא לוגיקת מצבים.
+    נקודת ה-20% מוגדרת ב-v_twenty_pct (ברירת מחדל 4.8V) והמקסימום ב-v_max (24.0V).
+    """
+    v = float(voltage_v)
+    if v <= v_min:
+        return 0.0
+    if v >= v_max:
+        return 100.0
+    if v <= v_twenty_pct:
+        span = max(1e-9, v_twenty_pct - v_min)
+        pct = ((v - v_min) / span) * 20.0
+    else:
+        span = max(1e-9, v_max - v_twenty_pct)
+        pct = 20.0 + ((v - v_twenty_pct) / span) * 80.0
+    return max(0.0, min(100.0, pct))
+
+#adding the charger state reading function without any state logic or battery model.
+def read_charger_connected(charger_state: bool | None = None, source_fn=None) -> bool:
+    """
+    קריאת מצב מטען חיצוני (bool) ללא לוגיקת מצבים או מודל סוללה.
+    """
+    if callable(source_fn):
+        return bool(source_fn())
+    return bool(charger_state)
 
 class TileStoreAdapter:
     """מתאם טעינת אריחים עם תמיכה בהזרקת תקלות/עיכובי SD ללא תלות ב-pygame."""

@@ -82,6 +82,166 @@ class NavigationStateMachineTests(unittest.TestCase):
             self.assertTrue(machine.handle_event("CYCLE_BRIGHTNESS"))
             self.assertEqual(machine.brightness_pct, expected)
 
+    def test_cycle_brightness_cycles_levels_and_recovers_from_invalid_level(self):
+        machine = NavigationStateMachine()
+
+        for expected in (70, 40, 20, 100):
+            machine.cycle_brightness()
+            self.assertEqual(machine.brightness_pct, expected)
+            self.assertEqual(machine._user_brightness_pct, expected)
+
+        machine.brightness_pct = 55
+        machine.cycle_brightness()
+        self.assertEqual(machine.brightness_pct, 100)
+        self.assertEqual(machine._user_brightness_pct, 100)
+
+    def test_battery_logic_enters_low_power_and_saves_user_brightness(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.cycle_brightness()
+        self.assertEqual(machine.brightness_pct, 70)
+
+        at_threshold = machine.update_battery_logic(
+            battery_pct=20.0,
+            battery_voltage_v=4.8,
+            charger_connected=False,
+        )
+        self.assertFalse(at_threshold["state_changed"])
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertFalse(machine._auto_low_power_active)
+
+        entered = machine.update_battery_logic(
+            battery_pct=19.9,
+            battery_voltage_v=4.7,
+            charger_connected=False,
+        )
+
+        self.assertTrue(entered["state_changed"])
+        self.assertTrue(entered["low_power_active"])
+        self.assertEqual(machine.state, SystemState.LOW_POWER)
+        self.assertTrue(machine._auto_low_power_active)
+        self.assertEqual(machine._user_brightness_pct, 70)
+        self.assertEqual(machine.brightness_pct, 20)
+
+    def test_battery_logic_does_not_enter_low_power_while_charging(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+
+        result = machine.update_battery_logic(
+            battery_pct=19.9,
+            battery_voltage_v=4.7,
+            charger_connected=True,
+        )
+
+        self.assertFalse(result["state_changed"])
+        self.assertFalse(result["low_power_active"])
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertFalse(machine._auto_low_power_active)
+        self.assertEqual(machine.brightness_pct, 100)
+
+    def test_manual_brightness_in_low_power_disables_auto_reset(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.update_battery_logic(
+            battery_pct=19.9,
+            battery_voltage_v=4.7,
+            charger_connected=False,
+        )
+
+        machine.cycle_brightness()
+
+        self.assertFalse(machine._auto_low_power_active)
+        self.assertEqual(machine.brightness_pct, 100)
+        self.assertEqual(machine._user_brightness_pct, 100)
+
+        result = machine.update_battery_logic(
+            battery_pct=49.9,
+            battery_voltage_v=10.0,
+            charger_connected=False,
+        )
+        self.assertFalse(result["state_changed"])
+        self.assertEqual(machine.state, SystemState.LOW_POWER)
+        self.assertEqual(machine.brightness_pct, 100)
+        self.assertEqual(machine._user_brightness_pct, 100)
+
+    def test_battery_logic_exits_low_power_at_exit_threshold(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.cycle_brightness()
+        machine.update_battery_logic(
+            battery_pct=19.9,
+            battery_voltage_v=4.7,
+            charger_connected=False,
+        )
+
+        before_exit = machine.update_battery_logic(
+            battery_pct=49.9,
+            battery_voltage_v=11.0,
+            charger_connected=True,
+        )
+        self.assertTrue(before_exit["low_power_active"])
+        self.assertEqual(machine.state, SystemState.LOW_POWER)
+
+        exited = machine.update_battery_logic(
+            battery_pct=50.0,
+            battery_voltage_v=12.0,
+            charger_connected=True,
+        )
+
+        self.assertTrue(exited["state_changed"])
+        self.assertFalse(exited["low_power_active"])
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertFalse(machine._auto_low_power_active)
+        self.assertEqual(machine.brightness_pct, 70)
+        self.assertEqual(machine._user_brightness_pct, 70)
+
+    def test_safe_mode_entry_requires_low_voltage_regardless_of_charger(self):
+        for charger_connected in (False, True):
+            with self.subTest(charger_connected=charger_connected):
+                machine = NavigationStateMachine()
+                machine.transition_to(SystemState.MAIN_MENU)
+
+                result = machine.update_battery_logic(
+                    battery_pct=100.0,
+                    battery_voltage_v=1.9,
+                    charger_connected=charger_connected,
+                )
+
+                self.assertTrue(result["state_changed"])
+                self.assertTrue(result["safe_mode_active"])
+                self.assertEqual(machine.state, SystemState.SAFE_MODE)
+                self.assertEqual(machine.brightness_pct, 0)
+
+    def test_safe_mode_stays_dim_below_threshold_and_exits_above_threshold(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.cycle_brightness()
+        machine.update_battery_logic(
+            battery_pct=100.0,
+            battery_voltage_v=1.9,
+            charger_connected=True,
+        )
+
+        while_low = machine.update_battery_logic(
+            battery_pct=100.0,
+            battery_voltage_v=1.9,
+            charger_connected=False,
+        )
+        self.assertFalse(while_low["state_changed"])
+        self.assertTrue(while_low["safe_mode_active"])
+        self.assertEqual(machine.state, SystemState.SAFE_MODE)
+        self.assertEqual(machine.brightness_pct, 0)
+
+        exited = machine.update_battery_logic(
+            battery_pct=100.0,
+            battery_voltage_v=2.0,
+            charger_connected=True,
+        )
+        self.assertTrue(exited["state_changed"])
+        self.assertFalse(exited["safe_mode_active"])
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertEqual(machine.brightness_pct, 70)
+
     def test_error_pauses_recording_and_recovery_returns_to_menu(self):
         machine = NavigationStateMachine()
         machine.transition_to(SystemState.MAIN_MENU)

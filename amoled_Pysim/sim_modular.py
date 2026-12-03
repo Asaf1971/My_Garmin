@@ -9,12 +9,14 @@ try:
     from . import esp32_budget_sim
     from .state_machine import SystemState, NavSubState, NavigationStateMachine
     from .gps_udp_receiver import LiveGpsUdpReceiver
+    from .comm_and_io import voltage_to_battery_pct
 except ImportError:
     import nav_core
     import comm_and_io
     import esp32_budget_sim
     from state_machine import SystemState, NavSubState, NavigationStateMachine
     from gps_udp_receiver import LiveGpsUdpReceiver
+    from comm_and_io import voltage_to_battery_pct
 
 # --- מידות מסך AMOLED-1.8 ---
 SCREEN_W = 368
@@ -117,8 +119,8 @@ def draw_button(
 def apply_brightness_overlay(screen: pygame.Surface, brightness_pct: int):
     if brightness_pct >= 100:
         return
-    darkness = int(round((100 - brightness_pct) * 2.15))
-    darkness = max(0, min(220, darkness))
+    darkness = int(round((100 - brightness_pct) * 1.4))
+    darkness = max(0, min(120, darkness))
     dim_surf = pygame.Surface((SCREEN_W, SCREEN_H), pygame.SRCALPHA)
     dim_surf.fill((0, 0, 0, darkness))
     screen.blit(dim_surf, (0, 0))
@@ -171,7 +173,21 @@ def main():
     tile_store = PygameTileStore(small_font, real_tiles_dir, lat0, lon0)
     ram_cache = nav_core.RAMTileCache(tile_store.load_sim_tile, max_tiles=nav_core.MAX_RAM_TILES)
     fsm = NavigationStateMachine(boot_duration_sec=1.0)
-
+    
+    battery_io = esp32_budget_sim.BatteryIoAdapter(
+        initial_voltage_v=24.0,
+        brightness_pct=fsm.brightness_pct,
+        charger_connected=False,
+        tau_charge=1.0,
+        command_queue=cmd_queue,
+    )
+    
+    # will be deleted after succsesssful E2E test of the new battery_io logic
+    # charger_connected = battery_io.read_charger_connected()
+    # battery_voltage_v = battery_io.read_voltage()
+    # battery_pct = esp32_budget_sim.BatteryIoAdapter.voltage_to_pct(battery_voltage_v)
+    btn_charger = pygame.Rect(SCREEN_W - 188, 32, 74, 20)
+    charger_connected = False
     idx = 0
     zoom_idx = 4
     heading_up = False
@@ -299,6 +315,7 @@ def main():
     running = True
     try:
         while running:
+            #print(f"state={fsm.state} boot={getattr(fsm, 'boot_elapsed_sec', None)}/{getattr(fsm, 'boot_duration_sec', None)} v={battery_voltage_v:.2f}")
             dt_frame = clock.tick(30) / 1000.0
             sim_time_sec += dt_frame
             compute_ms_accum = 0.0
@@ -309,9 +326,28 @@ def main():
             io_ms_accum += bridge_io_ms
             gps_snap = gps_rx.get_snapshot()
 
-            # 2. תזמון טיק FSM
-            cmd_queue.push("TICK", {"dt_sec": dt_frame}, timestamp_sec=sim_time_sec)
+            # 2. read the battery voltage and charger state, and update the FSM accordingly
+            #charger_connected = battery_io.read_charger_connected()
+            reading = battery_io.step_and_read(
+                dt_frame,
+                brightness_pct=fsm.brightness_pct,
+                charger_connected=charger_connected,
+            )
+            battery_pct = voltage_to_battery_pct(reading.voltage_v)
 
+            if fsm.state != SystemState.POWER_ON:
+                fsm.update_battery_logic(
+                battery_pct=battery_pct,
+                battery_voltage_v=reading.voltage_v,
+                charger_connected=charger_connected,
+                )
+
+            # print(
+            #     f"[DBG] state={fsm.state.name} boot={fsm.boot_elapsed_sec:.2f}/{fsm.boot_duration_sec:.2f} "
+            #     f"v={reading.voltage_v:.2f} pct={battery_pct:.1f} brt={fsm.brightness_pct} chg={charger_connected}"
+            # )
+            fsm.update(dt_frame)
+            
             # 3. קליטת אירועי קלט מ-pygame והמרתם לפקודות בתור הדטרמיניסטי
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
@@ -384,7 +420,7 @@ def main():
                             switch_gps_source(not use_live_gps)
 
                     elif fsm.state == SystemState.LOW_POWER:
-                        if event.key == pygame.K_SPACE:
+                         if event.key == pygame.K_SPACE:
                             cmd_queue.push("TRANSITION", {"target_state": fsm.prev_state, "reason": "Wake"}, sim_time_sec)
 
                     elif fsm.state == SystemState.FIRMWARE_UPDATE:
@@ -393,6 +429,17 @@ def main():
 
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     pos = event.pos
+                    if btn_charger.collidepoint(pos):
+                        charger_connected = not charger_connected
+                        if hasattr(battery_io, "set_charger_connected"):
+                            battery_io.set_charger_connected(charger_connected)
+                        print(f"[IO] Charger toggled -> {'ON' if charger_connected else 'OFF'}")
+                    
+                    # will be deleted after succsesssful E2E test of the new battery_io logic
+                    # if btn_charger.collidepoint(pos):
+                    #     charger_connected = battery_io.toggle_charger(sim_time_sec)
+                    #     print(f"[IO] Charger toggled -> {'ON' if charger_connected else 'OFF'}")
+                    
                     if fsm.state == SystemState.MAIN_MENU:
                         if btn_menu_nav.collidepoint(pos):
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.NAV_RECORDING, "reason": "Touch Nav"}, sim_time_sec)
@@ -418,8 +465,9 @@ def main():
                             target = fsm.prev_state if fsm.prev_state == SystemState.NAV_RECORDING else SystemState.MAIN_MENU
                             cmd_queue.push("TRANSITION", {"target_state": target, "reason": "Save & Back"}, sim_time_sec)
 
-                    elif fsm.state == SystemState.LOW_POWER:
-                        cmd_queue.push("TRANSITION", {"target_state": fsm.prev_state, "reason": "Touch Wake"}, sim_time_sec)
+                    # will be deleted after succsesssful E2E test of the new battery_io logic
+                    # elif fsm.state == SystemState.LOW_POWER:
+                    #     cmd_queue.push("TRANSITION", {"target_state": fsm.prev_state, "reason": "Touch Wake"}, sim_time_sec)
 
                     elif fsm.state == SystemState.FIRMWARE_UPDATE:
                         if btn_sub_back.collidepoint(pos):
@@ -528,16 +576,27 @@ def main():
                 draw_button(screen, btn_set_mode, f"Map Mode: {mode_txt} [M]", font, (32, 48, 70))
                 draw_button(screen, btn_set_zoom, f"Default Zoom: {ZOOM_NAMES[zoom_idx]}", font, (32, 48, 70))
                 draw_button(screen, btn_set_bright, f"Brightness: {fsm.brightness_pct}% [B]", font, (32, 48, 70))
+                
+                draw_button(
+                screen,
+                btn_charger,
+                f"CHG:{'ON' if charger_connected else 'OFF'}",
+                small_font,
+                (26, 92, 62) if charger_connected else (58, 42, 46),
+                )
+                bat_text = (
+                    f"{voltage_to_battery_pct(reading.voltage_v):4.0f}% {reading.voltage_v:4.1f}V"
+                    f"{' [CHG]' if charger_connected else ''}"
+                )
+                bat_color = (255, 110, 110) if fsm.state == SystemState.SAFE_MODE else (210, 230, 245)
+                screen.blit(small_font.render(bat_text, True, bat_color), (SCREEN_W - 106, 35))
+                
                 draw_button(screen, btn_set_gps_src, f"GPS: {src_lbl} [L]", font, (28, 68, 92))
                 back_lbl = "Back to Navigation [ESC]" if fsm.prev_state == SystemState.NAV_RECORDING else "Back to Menu [ESC]"
                 draw_button(screen, btn_sub_back, back_lbl, font, (28, 78, 60), (0, 200, 130))
 
-            elif fsm.state == SystemState.LOW_POWER:
-                screen.fill((8, 11, 16))
-                screen.blit(title_font.render("LOW POWER / SLEEP", True, (130, 175, 210)), (84, 165))
-                screen.blit(font.render("Screen Dimmed & Map Paused", True, (140, 160, 180)), (68, 205))
-                screen.blit(small_font.render("Tap screen or press SPACE to wake", True, (110, 135, 160)), (66, 242))
-
+            #elif fsm.state == SystemState.LOW_POWER:
+                
             elif fsm.state == SystemState.FIRMWARE_UPDATE:
                 screen.blit(title_font.render("FIRMWARE UPDATE", True, (255, 195, 70)), (96, 56))
                 screen.blit(font.render("Nav & Tiles Suspended", True, (210, 220, 230)), (92, 110))
@@ -764,6 +823,18 @@ def main():
                 else:
                     status_line = f"{fsm.nav_substate.value[:4]} | S#{session_num}:{gpx_recorder.points_written}pt | {speed_kmh:4.1f}km/h"
                 screen.blit(small_font.render(status_line, True, sub_colors[fsm.nav_substate]), (8, 34))
+                
+                #Charger status and battery info
+                draw_button(
+                screen,
+                btn_charger,
+                f"CHG:{'ON' if charger_connected else 'OFF'}",
+                small_font,
+                (26, 92, 62) if charger_connected else (75, 40, 46),
+                )
+                bat_text = f"{voltage_to_battery_pct(reading.voltage_v):3.0f}% {reading.voltage_v:4.1f}V"
+                bat_color = (255, 110, 110) if fsm.state == SystemState.SAFE_MODE else (210, 230, 245)
+                screen.blit(small_font.render(bat_text, True, bat_color), (SCREEN_W - 108, 35))
 
                 is_panned = math.hypot(pan_dx_px, pan_dy_px) >= 1.0 or fsm.pan_active
                 coord_bg = pygame.Surface((246, 20), pygame.SRCALPHA)
@@ -828,6 +899,17 @@ def main():
                 print(f"[ESP32-BUDGET] {', '.join(last_budget_report.warnings)}")
 
             apply_brightness_overlay(screen, fsm.brightness_pct)
+            # draw charger button highlight if in SAFE_MODE
+            if fsm.state == SystemState.SAFE_MODE:
+                draw_button(
+                    screen,
+                    btn_charger,
+                    f"CHG:{'ON' if charger_connected else 'OFF'}",
+                    small_font,
+                    (45, 165, 105) if charger_connected else (190, 65, 75),
+                    border_color=(245, 250, 255),
+                )
+            
             pygame.display.flip()
     finally:
         budget_sim.close(print_summary=True)
