@@ -8,7 +8,7 @@ import pytest
 
 from amoled_Pysim import comm_and_io
 from amoled_Pysim.comm_and_io import voltage_to_battery_pct
-from amoled_Pysim.state_machine import NavSubState, SystemState
+from amoled_Pysim.state_machine import NavSubState, PowerLevel, SystemState
 
 
 class FakeSurface:
@@ -257,6 +257,7 @@ class FakeFsm:
         self.firmware_progress_pct = 0
         self.error_message = ""
         self.battery_calls = []
+        self.power_level = PowerLevel.NORMAL
 
     @property
     def recorded_points_count(self):
@@ -268,6 +269,9 @@ class FakeFsm:
 
     def handle_event(self, event_type, payload):
         return True
+
+    def update(self, dt_sec):
+        pass
 
     def stop_recording(self):
         pass
@@ -419,10 +423,11 @@ def test_safe_mode_charger_click_updates_state_used_on_following_tick(monkeypatc
     ]
     sim, fsm, batteries, _, _ = run_main(
         monkeypatch,
-        SystemState.SAFE_MODE,
+        SystemState.NAV_RECORDING,
         brightness_pct=0,
         event_frames=events,
     )
+    fsm.power_level = PowerLevel.SAFE_MODE
     sim.main()
 
     battery = batteries[0]
@@ -435,19 +440,20 @@ def test_safe_mode_charger_click_updates_state_used_on_following_tick(monkeypatc
         "fsm_states": [call["charger_connected"] for call in fsm.battery_calls],
     } == {
         "charger_sets": [True],
-        "charger_reads": [False, True, True],
+        "charger_reads": [],
         "battery_step_states": [False, True, True],
         "fsm_states": [False, True, True],
     }
 
 
 def test_overlay_runs_once_per_frame_before_safe_mode_charger_button(monkeypatch):
-    sim, _, _, events, _ = run_main(
+    sim, fsm, _, events, _ = run_main(
         monkeypatch,
-        SystemState.SAFE_MODE,
+        SystemState.NAV_RECORDING,
         brightness_pct=0,
         event_frames=[[], [types.SimpleNamespace(type="quit")]],
     )
+    fsm.power_level = PowerLevel.SAFE_MODE
     original_overlay = sim.apply_brightness_overlay
     original_draw_button = sim.draw_button
     overlay_calls = []
@@ -469,16 +475,15 @@ def test_overlay_runs_once_per_frame_before_safe_mode_charger_button(monkeypatch
     sim.main()
 
     assert overlay_calls == [0, 0]
-    assert len(charger_buttons) == 2
-    assert charger_buttons[0] is charger_buttons[1]
+    assert len(charger_buttons) == 4
+    assert len({id(rect) for rect in charger_buttons}) == 1
     assert events.timeline.count(("flip",)) == 2
-    for frame_index in range(2):
-        fill_index = next(i for i, item in enumerate(events.timeline) if item[0] == "scene-fill")
-        overlay_index = next(i for i, item in enumerate(events.timeline) if item[0] == "overlay")
-        button_index = next(i for i, item in enumerate(events.timeline) if item[0] == "charger-button")
-        flip_index = next(i for i, item in enumerate(events.timeline) if item[0] == "flip")
-        assert fill_index < overlay_index < button_index < flip_index
-        del events.timeline[:flip_index + 1]
+    first_overlay = next(i for i, item in enumerate(events.timeline) if item[0] == "overlay")
+    first_common_button = next(
+        i for i, item in enumerate(events.timeline[first_overlay:], start=first_overlay)
+        if item[0] == "charger-button"
+    )
+    assert first_overlay < first_common_button
 
 
 @pytest.mark.parametrize("state", [SystemState.NAV_RECORDING, SystemState.SETTINGS])

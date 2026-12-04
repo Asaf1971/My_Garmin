@@ -7,14 +7,14 @@ try:
     from . import nav_core
     from . import comm_and_io
     from . import esp32_budget_sim
-    from .state_machine import SystemState, NavSubState, NavigationStateMachine
+    from .state_machine import SystemState, NavSubState, PowerLevel, NavigationStateMachine
     from .gps_udp_receiver import LiveGpsUdpReceiver
     from .comm_and_io import voltage_to_battery_pct
 except ImportError:
     import nav_core
     import comm_and_io
     import esp32_budget_sim
-    from state_machine import SystemState, NavSubState, NavigationStateMachine
+    from state_machine import SystemState, NavSubState, PowerLevel, NavigationStateMachine
     from gps_udp_receiver import LiveGpsUdpReceiver
     from comm_and_io import voltage_to_battery_pct
 
@@ -207,7 +207,6 @@ def main():
     btn_menu_nav = pygame.Rect(44, 120, 280, 44)
     btn_menu_set = pygame.Rect(44, 178, 280, 44)
     btn_menu_fw = pygame.Rect(44, 236, 280, 44)
-    btn_menu_lp = pygame.Rect(44, 294, 280, 44)
     btn_menu_err = pygame.Rect(44, 352, 280, 40)
 
     btn_sub_back = pygame.Rect(44, 360, 280, 44)
@@ -360,8 +359,6 @@ def main():
                         elif fsm.state == SystemState.SETTINGS:
                             target = fsm.prev_state if fsm.prev_state == SystemState.NAV_RECORDING else SystemState.MAIN_MENU
                             cmd_queue.push("TRANSITION", {"target_state": target, "reason": "Back from Settings"}, sim_time_sec)
-                        elif fsm.state == SystemState.LOW_POWER:
-                            cmd_queue.push("TRANSITION", {"target_state": SystemState.MAIN_MENU, "reason": "ESC"}, sim_time_sec)
                         elif fsm.state == SystemState.ERROR:
                             cmd_queue.push("RECOVER", {}, sim_time_sec)
 
@@ -372,8 +369,6 @@ def main():
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.SETTINGS, "reason": "Open Settings"}, sim_time_sec)
                         elif event.key == pygame.K_3:
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.FIRMWARE_UPDATE, "reason": "Firmware Update"}, sim_time_sec)
-                        elif event.key == pygame.K_4:
-                            cmd_queue.push("TRANSITION", {"target_state": SystemState.LOW_POWER, "reason": "Manual Low Power"}, sim_time_sec)
                         elif event.key == pygame.K_l:
                             switch_gps_source(not use_live_gps)
                         elif event.key == pygame.K_e:
@@ -419,10 +414,7 @@ def main():
                         elif event.key == pygame.K_l:
                             switch_gps_source(not use_live_gps)
 
-                    elif fsm.state == SystemState.LOW_POWER:
-                         if event.key == pygame.K_SPACE:
-                            cmd_queue.push("TRANSITION", {"target_state": fsm.prev_state, "reason": "Wake"}, sim_time_sec)
-
+                    
                     elif fsm.state == SystemState.FIRMWARE_UPDATE:
                         if event.key == pygame.K_RETURN and fsm.firmware_progress_pct >= 100:
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.POWER_ON, "reason": "Reboot after FW"}, sim_time_sec)
@@ -447,8 +439,7 @@ def main():
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.SETTINGS, "reason": "Touch Settings"}, sim_time_sec)
                         elif btn_menu_fw.collidepoint(pos):
                             cmd_queue.push("TRANSITION", {"target_state": SystemState.FIRMWARE_UPDATE, "reason": "Touch FW"}, sim_time_sec)
-                        elif btn_menu_lp.collidepoint(pos):
-                            cmd_queue.push("TRANSITION", {"target_state": SystemState.LOW_POWER, "reason": "Touch LowPower"}, sim_time_sec)
+                        
                         elif btn_menu_err.collidepoint(pos):
                             cmd_queue.push("ERROR", {"message": "Simulated Hardware Fault"}, sim_time_sec)
 
@@ -564,7 +555,6 @@ def main():
                 draw_button(screen, btn_menu_nav, nav_lbl, font, (28, 82, 62), (0, 200, 130))
                 draw_button(screen, btn_menu_set, "[2] Settings", font, (32, 48, 70))
                 draw_button(screen, btn_menu_fw, "[3] Firmware Update", font, (32, 48, 70))
-                draw_button(screen, btn_menu_lp, "[4] Low Power / Sleep", font, (32, 48, 70))
                 draw_button(screen, btn_menu_err, "[E] Test Error State", small_font, (75, 34, 40), (190, 80, 90))
 
             elif fsm.state == SystemState.SETTINGS:
@@ -588,15 +578,20 @@ def main():
                     f"{voltage_to_battery_pct(reading.voltage_v):4.0f}% {reading.voltage_v:4.1f}V"
                     f"{' [CHG]' if charger_connected else ''}"
                 )
-                bat_color = (255, 110, 110) if fsm.state == SystemState.SAFE_MODE else (210, 230, 245)
+                if fsm.power_level == PowerLevel.SAFE_MODE:
+                    bat_color = (255, 110, 110)
+                elif fsm.power_level == PowerLevel.LOW_POWER:
+                    bat_color = (255, 195, 70)
+                else:
+                    bat_color = (210, 230, 245)
+                
                 screen.blit(small_font.render(bat_text, True, bat_color), (SCREEN_W - 106, 35))
                 
                 draw_button(screen, btn_set_gps_src, f"GPS: {src_lbl} [L]", font, (28, 68, 92))
                 back_lbl = "Back to Navigation [ESC]" if fsm.prev_state == SystemState.NAV_RECORDING else "Back to Menu [ESC]"
                 draw_button(screen, btn_sub_back, back_lbl, font, (28, 78, 60), (0, 200, 130))
 
-            #elif fsm.state == SystemState.LOW_POWER:
-                
+                            
             elif fsm.state == SystemState.FIRMWARE_UPDATE:
                 screen.blit(title_font.render("FIRMWARE UPDATE", True, (255, 195, 70)), (96, 56))
                 screen.blit(font.render("Nav & Tiles Suspended", True, (210, 220, 230)), (92, 110))
@@ -624,251 +619,323 @@ def main():
                         io_ms_accum += tick_gpx_ms
 
                 curr = active_points[idx]
-                pos_key = (round(curr["lat"], 6), round(curr["lon"], 6))
-                if pos_key != last_printed_pos:
-                    last_printed_pos = pos_key
-                    src_tag = "LIVE" if use_live_gps else f"GPX[{idx}]"
-                    print(f"[{src_tag}] Lat: {curr['lat']:.6f}, Lon: {curr['lon']:.6f}")
-
-                smoothed_heading_deg = nav_core.smooth_angle_deg(
-                    smoothed_heading_deg,
-                    curr["bearing_deg"],
-                    HEADING_SMOOTH_FACTOR,
-                )
-                active_map_angle = smoothed_heading_deg if heading_up else 0.0
-
-                view_width_m = ZOOM_LEVELS_M[zoom_idx]
-                tile_size_m = nav_core.TILE_SIZE_M[zoom_idx]
-                px_per_m = SCREEN_W / view_width_m
-
-                pan_dx_px, pan_dy_px = fsm.pan_offset_px
-                if heading_up:
-                    rad_h = math.radians(-active_map_angle)
-                    wx_px = pan_dx_px * math.cos(rad_h) - pan_dy_px * math.sin(rad_h)
-                    wy_px = pan_dx_px * math.sin(rad_h) + pan_dy_px * math.cos(rad_h)
-                else:
-                    wx_px, wy_px = pan_dx_px, pan_dy_px
-
-                east_m = -wx_px / px_per_m
-                north_m = wy_px / px_per_m
-                look_lat, look_lon = nav_core.meters_to_latlon(curr["lat"], curr["lon"], east_m, north_m)
-
-                last_curr_pt = curr
-                last_look_lat = look_lat
-                last_look_lon = look_lon
-                last_active_map_angle = active_map_angle
-
-                (_, _, wanted_keys), nav_calc_ms = budget_sim.run_substep(
-                    nav_core.select_top5_tiles,
-                    look_lat,
-                    look_lon,
-                    curr["bearing_deg"],
-                    zoom_idx,
-                    lat0,
-                    lon0,
-                    tile_size_m,
-                    nav_core.MAX_RAM_TILES,
-                )
-                compute_ms_accum += nav_calc_ms
-
-                tile_events, cache_ms = budget_sim.run_substep(ram_cache.update_tiles, wanted_keys)
-                compute_ms_accum += cache_ms
-                if tile_events:
-                    print(" | ".join(tile_events))
-
-                screen.fill((0, 0, 0))
-
-                side_px = max(1, int(round(tile_size_m * px_per_m)))
-                diag_px = int(math.ceil(math.hypot(SCREEN_W, SCREEN_H))) + side_px * 2 + 40
-                if diag_px % 2 == 1:
-                    diag_px += 1
-
-                world_surf = pygame.Surface((diag_px, diag_px))
-                world_surf.fill((0, 0, 0))
-                w_cx = diag_px // 2
-                w_cy = diag_px // 2
-
-                if tile_store.use_real_map:
-                    osm_z = SIM_TO_OSM_ZOOM[min(zoom_idx, len(SIM_TO_OSM_ZOOM) - 1)]
-                    center_ox, center_oy, _, _ = nav_core.resolve_center_tile_and_anchor(look_lat, look_lon, osm_z)
-                    lat_t0, lon_l0, lat_b0, lon_r0 = nav_core.osm_tile_bounds_latlon(center_ox, center_oy, osm_z)
-                    osm_w_m, osm_h_m = nav_core.offset_meters(lat_b0, lon_l0, lat_t0, lon_r0)
-                    osm_tile_m = max(10.0, min(abs(osm_w_m), abs(osm_h_m)))
-                    radius_tiles = max(2, int(math.ceil((diag_px / px_per_m) / osm_tile_m)) + 1)
-
-                    for ox in range(center_ox - radius_tiles, center_ox + radius_tiles + 1):
-                        for oy in range(center_oy - radius_tiles, center_oy + radius_tiles + 1):
-                            lat_t, lon_l, lat_b, lon_r = nav_core.osm_tile_bounds_latlon(ox, oy, osm_z)
-                            dx_l, dy_t = nav_core.offset_meters(look_lat, look_lon, lat_t, lon_l)
-                            dx_r, dy_b = nav_core.offset_meters(look_lat, look_lon, lat_b, lon_r)
-
-                            x1 = int(round(w_cx + dx_l * px_per_m))
-                            y1 = int(round(w_cy - dy_t * px_per_m))
-                            x2 = int(round(w_cx + dx_r * px_per_m))
-                            y2 = int(round(w_cy - dy_b * px_per_m))
-
-                            rect_w = max(1, (x2 - x1) + 1)
-                            rect_h = max(1, (y2 - y1) + 1)
-
-                            raw_img = tile_store.load_osm_tile(osm_z, ox, oy)
-                            if raw_img is None:
-                                pygame.draw.rect(world_surf, (0, 0, 0), pygame.Rect(x1, y1, rect_w, rect_h))
-                            else:
-                                scaled = pygame.transform.smoothscale(raw_img, (rect_w, rect_h))
-                                world_surf.blit(scaled, (x1, y1))
-                else:
-                    #start measuring tile shift time
-                    t_shift_start = time.perf_counter()
-                    #tile_geom_list = []
-                    
-                    for (_, tx, ty), tile_surf in ram_cache.tiles.items():
-                        x_min_m, x_max_m, y_min_m, y_max_m = nav_core.tile_bounds_meters(tx, ty, tile_size_m)
-                        lat_top, lon_left = nav_core.meters_to_latlon(lat0, lon0, x_min_m, y_max_m)
-                        lat_bot, lon_right = nav_core.meters_to_latlon(lat0, lon0, x_max_m, y_min_m)
-
-                        dx_left, dy_top = nav_core.offset_meters(look_lat, look_lon, lat_top, lon_left)
-                        dx_right, dy_bot = nav_core.offset_meters(look_lat, look_lon, lat_bot, lon_right)
-                        #tile_geom_list.append((tx, ty, tile_surf, dx_left, dy_top, dx_right, dy_bot))
-                        x1 = int(round(w_cx + dx_left * px_per_m))
-                        y1 = int(round(w_cy - dy_top * px_per_m))
-                        x2 = int(round(w_cx + dx_right * px_per_m))
-                        y2 = int(round(w_cy - dy_bot * px_per_m))
-                    
-                    tile_shift_ms = (time.perf_counter() - t_shift_start) * 1000.0
-                    compute_ms_accum += tile_shift_ms
-                    # end measuring tile shift time
-                                       
-                    prep_angle = active_map_angle if heading_up else 0.0
-                    _ = math.cos(math.radians(prep_angle))
-                    _ = math.sin(math.radians(prep_angle))
-                    
-                    #start measuring tile rotation calculation time
-                    t_rot_prep_start = time.perf_counter()
-                    if heading_up:
-                        _ = nav_core.rotate_screen_around_point(
-                            CENTER_X + (curr["lon"] - look_lon) * 0.0,
-                            CENTER_Y,
-                            CENTER_X,
-                            CENTER_Y,
-                            prep_angle,
-                        )
-                    rot_prep_ms = (time.perf_counter() - t_rot_prep_start) * 1000.0
-                    compute_ms_accum += rot_prep_ms
-                    #end measuring tile rotation calculation time
-                    
-                    scaled = pygame.transform.scale(tile_surf, (max(1, (x2 - x1) + 1), max(1, (y2 - y1) + 1)))
-                    world_surf.blit(scaled, (x1, y1))
-                                                         
-
-                if heading_up:
-                    rotated_world = pygame.transform.rotate(world_surf, active_map_angle)
-                    rot_rect = rotated_world.get_rect(center=(CENTER_X, CENTER_Y))
-                    screen.blit(rotated_world, rot_rect.topleft)
-                else:
-                    screen.blit(world_surf, (CENTER_X - w_cx, CENTER_Y - w_cy))
-
-                if len(fsm.recorded_points) > 1:
-                    rec_screen_pts = []
-                    for pt_idx in fsm.recorded_points:
-                        if 0 <= pt_idx < len(active_points):
-                            p = active_points[pt_idx]
-                            dx_m, dy_m = nav_core.offset_meters(look_lat, look_lon, p["lat"], p["lon"])
-                            ux = CENTER_X + dx_m * px_per_m
-                            uy = CENTER_Y - dy_m * px_per_m
-                            if heading_up:
-                                ux, uy = nav_core.rotate_screen_around_point(ux, uy, CENTER_X, CENTER_Y, active_map_angle)
-                            rec_screen_pts.append((ux, uy))
-
-                    if len(rec_screen_pts) > 1:
-                        trail_color = (235, 55, 65) if fsm.nav_substate == NavSubState.RECORDING else (65, 155, 245)
-                        pygame.draw.lines(screen, trail_color, False, rec_screen_pts, 4)
-
-                rider_dx_m, rider_dy_m = nav_core.offset_meters(look_lat, look_lon, curr["lat"], curr["lon"])
-                rider_sx = CENTER_X + rider_dx_m * px_per_m
-                rider_sy = CENTER_Y - rider_dy_m * px_per_m
-                if heading_up:
-                    rider_sx, rider_sy = nav_core.rotate_screen_around_point(rider_sx, rider_sy, CENTER_X, CENTER_Y, active_map_angle)
-
-                arrow_angle = (curr["bearing_deg"] - active_map_angle) % 360.0 if heading_up else curr["bearing_deg"]
-                draw_heading_arrow(screen, int(round(rider_sx)), int(round(rider_sy)), arrow_angle)
-
-                speed_kmh = curr["speed_mps"] * 3.6
-                mode_str = "H-UP" if heading_up else "N-UP"
-                sub_colors = {
-                    NavSubState.IDLE_NAV: (160, 195, 225),
-                    NavSubState.RECORDING: (0, 230, 130),
-                    NavSubState.PAUSED: (255, 195, 65),
-                }
-                session_num = fsm.session_counter
-
-                pygame.draw.rect(screen, (18, 23, 31), (0, 0, SCREEN_W, 56))
-                pygame.draw.rect(screen, (18, 23, 31), (0, SCREEN_H - 48, SCREEN_W, 48))
-
-                screen.blit(font.render(f"{ZOOM_NAMES[zoom_idx]}|{mode_str}", True, (240, 245, 250)), (8, 8))
-
-                src_lbl = "LIVE" if use_live_gps else "GPX"
-                src_bg = (
-                    (24, 92, 65)
-                    if (use_live_gps and gps_snap["age_sec"] < 4.0)
-                    else ((120, 75, 24) if use_live_gps else (34, 48, 68))
-                )
-                draw_button(screen, btn_nav_src, f"{src_lbl}[L]", small_font, src_bg)
-                draw_button(screen, btn_nav_set, "SET[G]", small_font, (34, 48, 68))
-                draw_button(screen, btn_nav_bright, f"BRT {fsm.brightness_pct}%", small_font, (34, 48, 68))
-
-                if use_live_gps:
-                    age_s = gps_snap["age_sec"]
-                    fix_txt = f"FIX:{age_s:.1f}s" if gps_snap["point"] else f"WAIT UDP:{UDP_PORT}"
-                    status_line = f"{fsm.nav_substate.value[:4]} | {fix_txt} | {speed_kmh:4.1f}km/h"
-                else:
-                    status_line = f"{fsm.nav_substate.value[:4]} | S#{session_num}:{gpx_recorder.points_written}pt | {speed_kmh:4.1f}km/h"
-                screen.blit(small_font.render(status_line, True, sub_colors[fsm.nav_substate]), (8, 34))
                 
-                #Charger status and battery info
-                draw_button(
-                screen,
-                btn_charger,
-                f"CHG:{'ON' if charger_connected else 'OFF'}",
-                small_font,
-                (26, 92, 62) if charger_connected else (75, 40, 46),
-                )
-                bat_text = f"{voltage_to_battery_pct(reading.voltage_v):3.0f}% {reading.voltage_v:4.1f}V"
-                bat_color = (255, 110, 110) if fsm.state == SystemState.SAFE_MODE else (210, 230, 245)
-                screen.blit(small_font.render(bat_text, True, bat_color), (SCREEN_W - 108, 35))
+                if fsm.power_level == PowerLevel.SAFE_MODE:
+                    screen.fill((0, 0, 0))
+                    speed_kmh = curr["speed_mps"] * 3.6
+                    pygame.draw.rect(screen, (18, 23, 31), (0, 0, SCREEN_W, 56))
+                    draw_button(
+                        screen,
+                        btn_charger,
+                        f"CHG:{'ON' if charger_connected else 'OFF'}",
+                        small_font,
+                        (45, 165, 105) if charger_connected else (190, 65, 75),
+                        border_color=(245, 250, 255),
+                    )
+                    bat_text = f"{voltage_to_battery_pct(reading.voltage_v):3.0f}% {reading.voltage_v:4.1f}V [SAFE]"
+                    screen.blit(small_font.render(bat_text, True, (255, 110, 110)), (SCREEN_W - 135, 35))
+                    screen.blit(font.render("SAFE MODE - MIN POWER", True, (255, 110, 110)), (48, 170))
+                    if fsm.nav_substate == NavSubState.IDLE_NAV:
+                        safe_rec_lbl = "REC [SPC]"
+                    elif fsm.nav_substate == NavSubState.RECORDING:
+                        safe_rec_lbl = "PAUSE [SPC]"
+                    else:
+                        safe_rec_lbl = "RESUME [SPC]"
 
-                is_panned = math.hypot(pan_dx_px, pan_dy_px) >= 1.0 or fsm.pan_active
-                coord_bg = pygame.Surface((246, 20), pygame.SRCALPHA)
-                coord_bg.fill((14, 19, 26, 190))
-                screen.blit(coord_bg, (6, 60))
-                coord_prefix = "PAN " if is_panned else ""
-                coord_txt = f"{coord_prefix}{look_lat:.6f}, {look_lon:.6f}"
-                screen.blit(small_font.render(coord_txt, True, (255, 210, 110) if is_panned else (185, 225, 245)), (10, 63))
-
-                if last_budget_report is not None:
-                    b_color = (255, 95, 105) if last_budget_report.over_budget else (140, 230, 185)
-                    b_txt = f"ESP:{last_budget_report.estimated_esp32_ms:.1f}/{last_budget_report.budget_ms:.0f}ms"
-                    b_surf = small_font.render(b_txt, True, b_color)
-                    box_w = b_surf.get_width() + 10
-                    box_h = 20
-                    box_x = SCREEN_W - box_w - 6
-                    box_y = 60
-                    budget_bg = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
-                    budget_bg.fill((14, 19, 26, 200))
-                    screen.blit(budget_bg, (box_x, box_y))
-                    screen.blit(b_surf, (box_x + 5, box_y + 3))
-
-                if fsm.nav_substate == NavSubState.IDLE_NAV:
-                    rec_lbl, rec_bg = "REC [SPACE]", (26, 95, 65)
-                elif fsm.nav_substate == NavSubState.RECORDING:
-                    rec_lbl, rec_bg = "PAUSE [SPC]", (130, 92, 22)
+                    #drawing essential buttons in SAFE MODE
+                    draw_button(
+                        screen,
+                        btn_nav_rec,
+                        safe_rec_lbl,
+                        small_font,
+                        (25, 25, 25),
+                        border_color=(255, 255, 255),
+                        text_color=(255, 255, 255),
+                    )
+                    draw_button(
+                        screen,
+                        btn_nav_stop,
+                        "STOP [S]",
+                        small_font,
+                        (25, 25, 25),
+                        border_color=(255, 255, 255),
+                        text_color=(255, 255, 255),
+                    )
+                    draw_button(
+                        screen,
+                        btn_nav_center,
+                        "CENTER [C]",
+                        small_font,
+                        (25, 25, 25),
+                        border_color=(255, 255, 255),
+                        text_color=(255, 255, 255),
+                    )
+                    draw_button(
+                        screen,
+                        btn_nav_menu,
+                        "MENU [ESC]",
+                        small_font,
+                        (25, 25, 25),
+                        border_color=(255, 255, 255),
+                        text_color=(255, 255, 255),
+                    )
+                    screen.blit(small_font.render(f"GPS/REC ACTIVE | {speed_kmh:4.1f} km/h | PT:{gpx_recorder.points_written}", True, (200, 210, 220)), (44, 205))
                 else:
-                    rec_lbl, rec_bg = "RESUME [SP]", (26, 95, 65)
+                
+                    pos_key = (round(curr["lat"], 6), round(curr["lon"], 6))
+                    if pos_key != last_printed_pos:
+                        last_printed_pos = pos_key
+                        src_tag = "LIVE" if use_live_gps else f"GPX[{idx}]"
+                        print(f"[{src_tag}] Lat: {curr['lat']:.6f}, Lon: {curr['lon']:.6f}")
 
-                draw_button(screen, btn_nav_rec, rec_lbl, small_font, rec_bg)
-                draw_button(screen, btn_nav_stop, "STOP [S]", small_font, (85, 36, 42))
-                center_bg = (36, 92, 135) if is_panned else (30, 42, 58)
-                draw_button(screen, btn_nav_center, "CENTER [C]", small_font, center_bg)
-                draw_button(screen, btn_nav_menu, "MENU [ESC]", small_font, (38, 50, 68))
+                    smoothed_heading_deg = nav_core.smooth_angle_deg(
+                        smoothed_heading_deg,
+                        curr["bearing_deg"],
+                        HEADING_SMOOTH_FACTOR,
+                    )
+                                        
+                    active_map_angle = smoothed_heading_deg if heading_up else 0.0
+
+                    view_width_m = ZOOM_LEVELS_M[zoom_idx]
+                    tile_size_m = nav_core.TILE_SIZE_M[zoom_idx]
+                    px_per_m = SCREEN_W / view_width_m
+
+                    pan_dx_px, pan_dy_px = fsm.pan_offset_px
+                    if heading_up:
+                        rad_h = math.radians(-active_map_angle)
+                        wx_px = pan_dx_px * math.cos(rad_h) - pan_dy_px * math.sin(rad_h)
+                        wy_px = pan_dx_px * math.sin(rad_h) + pan_dy_px * math.cos(rad_h)
+                    else:
+                        wx_px, wy_px = pan_dx_px, pan_dy_px
+
+                    east_m = -wx_px / px_per_m
+                    north_m = wy_px / px_per_m
+                    look_lat, look_lon = nav_core.meters_to_latlon(curr["lat"], curr["lon"], east_m, north_m)
+
+                    last_curr_pt = curr
+                    last_look_lat = look_lat
+                    last_look_lon = look_lon
+                    last_active_map_angle = active_map_angle
+
+                    (_, _, wanted_keys), nav_calc_ms = budget_sim.run_substep(
+                        nav_core.select_top5_tiles,
+                        look_lat,
+                        look_lon,
+                        curr["bearing_deg"],
+                        zoom_idx,
+                        lat0,
+                        lon0,
+                        tile_size_m,
+                        nav_core.MAX_RAM_TILES,
+                    )
+                    compute_ms_accum += nav_calc_ms
+
+                    tile_events, cache_ms = budget_sim.run_substep(ram_cache.update_tiles, wanted_keys)
+                    compute_ms_accum += cache_ms
+                    if tile_events:
+                        print(" | ".join(tile_events))
+
+                    screen.fill((0, 0, 0))
+
+                    side_px = max(1, int(round(tile_size_m * px_per_m)))
+                    diag_px = int(math.ceil(math.hypot(SCREEN_W, SCREEN_H))) + side_px * 2 + 40
+                    if diag_px % 2 == 1:
+                        diag_px += 1
+
+                    world_surf = pygame.Surface((diag_px, diag_px))
+                    world_surf.fill((0, 0, 0))
+                    w_cx = diag_px // 2
+                    w_cy = diag_px // 2
+
+                    if tile_store.use_real_map:
+                        osm_z = SIM_TO_OSM_ZOOM[min(zoom_idx, len(SIM_TO_OSM_ZOOM) - 1)]
+                        center_ox, center_oy, _, _ = nav_core.resolve_center_tile_and_anchor(look_lat, look_lon, osm_z)
+                        lat_t0, lon_l0, lat_b0, lon_r0 = nav_core.osm_tile_bounds_latlon(center_ox, center_oy, osm_z)
+                        osm_w_m, osm_h_m = nav_core.offset_meters(lat_b0, lon_l0, lat_t0, lon_r0)
+                        osm_tile_m = max(10.0, min(abs(osm_w_m), abs(osm_h_m)))
+                        radius_tiles = max(2, int(math.ceil((diag_px / px_per_m) / osm_tile_m)) + 1)
+
+                        for ox in range(center_ox - radius_tiles, center_ox + radius_tiles + 1):
+                            for oy in range(center_oy - radius_tiles, center_oy + radius_tiles + 1):
+                                lat_t, lon_l, lat_b, lon_r = nav_core.osm_tile_bounds_latlon(ox, oy, osm_z)
+                                dx_l, dy_t = nav_core.offset_meters(look_lat, look_lon, lat_t, lon_l)
+                                dx_r, dy_b = nav_core.offset_meters(look_lat, look_lon, lat_b, lon_r)
+
+                                x1 = int(round(w_cx + dx_l * px_per_m))
+                                y1 = int(round(w_cy - dy_t * px_per_m))
+                                x2 = int(round(w_cx + dx_r * px_per_m))
+                                y2 = int(round(w_cy - dy_b * px_per_m))
+
+                                rect_w = max(1, (x2 - x1) + 1)
+                                rect_h = max(1, (y2 - y1) + 1)
+
+                                raw_img = tile_store.load_osm_tile(osm_z, ox, oy)
+                                if raw_img is None:
+                                    pygame.draw.rect(world_surf, (0, 0, 0), pygame.Rect(x1, y1, rect_w, rect_h))
+                                else:
+                                    scaled = pygame.transform.smoothscale(raw_img, (rect_w, rect_h))
+                                    world_surf.blit(scaled, (x1, y1))
+                    else:
+                        #start measuring tile shift time
+                        t_shift_start = time.perf_counter()
+                        #tile_geom_list = []
+                        
+                        for (_, tx, ty), tile_surf in ram_cache.tiles.items():
+                            x_min_m, x_max_m, y_min_m, y_max_m = nav_core.tile_bounds_meters(tx, ty, tile_size_m)
+                            lat_top, lon_left = nav_core.meters_to_latlon(lat0, lon0, x_min_m, y_max_m)
+                            lat_bot, lon_right = nav_core.meters_to_latlon(lat0, lon0, x_max_m, y_min_m)
+
+                            dx_left, dy_top = nav_core.offset_meters(look_lat, look_lon, lat_top, lon_left)
+                            dx_right, dy_bot = nav_core.offset_meters(look_lat, look_lon, lat_bot, lon_right)
+                            #tile_geom_list.append((tx, ty, tile_surf, dx_left, dy_top, dx_right, dy_bot))
+                            x1 = int(round(w_cx + dx_left * px_per_m))
+                            y1 = int(round(w_cy - dy_top * px_per_m))
+                            x2 = int(round(w_cx + dx_right * px_per_m))
+                            y2 = int(round(w_cy - dy_bot * px_per_m))
+                        
+                        tile_shift_ms = (time.perf_counter() - t_shift_start) * 1000.0
+                        compute_ms_accum += tile_shift_ms
+                        # end measuring tile shift time
+                                        
+                        prep_angle = active_map_angle if heading_up else 0.0
+                        _ = math.cos(math.radians(prep_angle))
+                        _ = math.sin(math.radians(prep_angle))
+                        
+                        #start measuring tile rotation calculation time
+                        t_rot_prep_start = time.perf_counter()
+                        if heading_up:
+                            _ = nav_core.rotate_screen_around_point(
+                                CENTER_X + (curr["lon"] - look_lon) * 0.0,
+                                CENTER_Y,
+                                CENTER_X,
+                                CENTER_Y,
+                                prep_angle,
+                            )
+                        rot_prep_ms = (time.perf_counter() - t_rot_prep_start) * 1000.0
+                        compute_ms_accum += rot_prep_ms
+                        #end measuring tile rotation calculation time
+                        
+                        scaled = pygame.transform.scale(tile_surf, (max(1, (x2 - x1) + 1), max(1, (y2 - y1) + 1)))
+                        world_surf.blit(scaled, (x1, y1))
+                                                            
+
+                    if heading_up:
+                        rotated_world = pygame.transform.rotate(world_surf, active_map_angle)
+                        rot_rect = rotated_world.get_rect(center=(CENTER_X, CENTER_Y))
+                        screen.blit(rotated_world, rot_rect.topleft)
+                    else:
+                        screen.blit(world_surf, (CENTER_X - w_cx, CENTER_Y - w_cy))
+
+                    if len(fsm.recorded_points) > 1:
+                        rec_screen_pts = []
+                        for pt_idx in fsm.recorded_points:
+                            if 0 <= pt_idx < len(active_points):
+                                p = active_points[pt_idx]
+                                dx_m, dy_m = nav_core.offset_meters(look_lat, look_lon, p["lat"], p["lon"])
+                                ux = CENTER_X + dx_m * px_per_m
+                                uy = CENTER_Y - dy_m * px_per_m
+                                if heading_up:
+                                    ux, uy = nav_core.rotate_screen_around_point(ux, uy, CENTER_X, CENTER_Y, active_map_angle)
+                                rec_screen_pts.append((ux, uy))
+
+                        if len(rec_screen_pts) > 1:
+                            trail_color = (235, 55, 65) if fsm.nav_substate == NavSubState.RECORDING else (65, 155, 245)
+                            pygame.draw.lines(screen, trail_color, False, rec_screen_pts, 4)
+
+                    rider_dx_m, rider_dy_m = nav_core.offset_meters(look_lat, look_lon, curr["lat"], curr["lon"])
+                    rider_sx = CENTER_X + rider_dx_m * px_per_m
+                    rider_sy = CENTER_Y - rider_dy_m * px_per_m
+                    if heading_up:
+                        rider_sx, rider_sy = nav_core.rotate_screen_around_point(rider_sx, rider_sy, CENTER_X, CENTER_Y, active_map_angle)
+
+                    arrow_angle = (curr["bearing_deg"] - active_map_angle) % 360.0 if heading_up else curr["bearing_deg"]
+                    draw_heading_arrow(screen, int(round(rider_sx)), int(round(rider_sy)), arrow_angle)
+
+                    speed_kmh = curr["speed_mps"] * 3.6
+                    mode_str = "H-UP" if heading_up else "N-UP"
+                    sub_colors = {
+                        NavSubState.IDLE_NAV: (160, 195, 225),
+                        NavSubState.RECORDING: (0, 230, 130),
+                        NavSubState.PAUSED: (255, 195, 65),
+                    }
+                    session_num = fsm.session_counter
+
+                    pygame.draw.rect(screen, (18, 23, 31), (0, 0, SCREEN_W, 56))
+                    pygame.draw.rect(screen, (18, 23, 31), (0, SCREEN_H - 48, SCREEN_W, 48))
+
+                    screen.blit(font.render(f"{ZOOM_NAMES[zoom_idx]}|{mode_str}", True, (240, 245, 250)), (8, 8))
+
+                    src_lbl = "LIVE" if use_live_gps else "GPX"
+                    src_bg = (
+                        (24, 92, 65)
+                        if (use_live_gps and gps_snap["age_sec"] < 4.0)
+                        else ((120, 75, 24) if use_live_gps else (34, 48, 68))
+                    )
+                    draw_button(screen, btn_nav_src, f"{src_lbl}[L]", small_font, src_bg)
+                    draw_button(screen, btn_nav_set, "SET[G]", small_font, (34, 48, 68))
+                    draw_button(screen, btn_nav_bright, f"BRT {fsm.brightness_pct}%", small_font, (34, 48, 68))
+
+                    if use_live_gps:
+                        age_s = gps_snap["age_sec"]
+                        fix_txt = f"FIX:{age_s:.1f}s" if gps_snap["point"] else f"WAIT UDP:{UDP_PORT}"
+                        status_line = f"{fsm.nav_substate.value[:4]} | {fix_txt} | {speed_kmh:4.1f}km/h"
+                    else:
+                        status_line = f"{fsm.nav_substate.value[:4]} | S#{session_num}:{gpx_recorder.points_written}pt | {speed_kmh:4.1f}km/h"
+                    screen.blit(small_font.render(status_line, True, sub_colors[fsm.nav_substate]), (8, 34))
+                    
+                    #Charger status and battery info
+                    draw_button(
+                    screen,
+                    btn_charger,
+                    f"CHG:{'ON' if charger_connected else 'OFF'}",
+                    small_font,
+                    (26, 92, 62) if charger_connected else (75, 40, 46),
+                    )
+                    
+                    pwr_tag = " [LOW]" if fsm.power_level == PowerLevel.LOW_POWER else (" [SAFE]" if fsm.power_level == PowerLevel.SAFE_MODE else "")
+                    bat_text = f"{voltage_to_battery_pct(reading.voltage_v):3.0f}% {reading.voltage_v:4.1f}V{pwr_tag}"
+                    if fsm.power_level == PowerLevel.SAFE_MODE:
+                        bat_color = (255, 110, 110)
+                    elif fsm.power_level == PowerLevel.LOW_POWER:
+                        bat_color = (255, 195, 70)
+                    else:
+                        bat_color = (210, 230, 245)
+                        
+                    screen.blit(small_font.render(bat_text, True, bat_color), (SCREEN_W - 108, 35))
+
+                    is_panned = math.hypot(pan_dx_px, pan_dy_px) >= 1.0 or fsm.pan_active
+                    coord_bg = pygame.Surface((246, 20), pygame.SRCALPHA)
+                    coord_bg.fill((14, 19, 26, 190))
+                    screen.blit(coord_bg, (6, 60))
+                    coord_prefix = "PAN " if is_panned else ""
+                    coord_txt = f"{coord_prefix}{look_lat:.6f}, {look_lon:.6f}"
+                    screen.blit(small_font.render(coord_txt, True, (255, 210, 110) if is_panned else (185, 225, 245)), (10, 63))
+
+                    if last_budget_report is not None:
+                        b_color = (255, 95, 105) if last_budget_report.over_budget else (140, 230, 185)
+                        b_txt = f"ESP:{last_budget_report.estimated_esp32_ms:.1f}/{last_budget_report.budget_ms:.0f}ms"
+                        b_surf = small_font.render(b_txt, True, b_color)
+                        box_w = b_surf.get_width() + 10
+                        box_h = 20
+                        box_x = SCREEN_W - box_w - 6
+                        box_y = 60
+                        budget_bg = pygame.Surface((box_w, box_h), pygame.SRCALPHA)
+                        budget_bg.fill((14, 19, 26, 200))
+                        screen.blit(budget_bg, (box_x, box_y))
+                        screen.blit(b_surf, (box_x + 5, box_y + 3))
+
+                    if fsm.nav_substate == NavSubState.IDLE_NAV:
+                        rec_lbl, rec_bg = "REC [SPACE]", (26, 95, 65)
+                    elif fsm.nav_substate == NavSubState.RECORDING:
+                        rec_lbl, rec_bg = "PAUSE [SPC]", (130, 92, 22)
+                    else:
+                        rec_lbl, rec_bg = "RESUME [SP]", (26, 95, 65)
+
+                    draw_button(screen, btn_nav_rec, rec_lbl, small_font, rec_bg)
+                    draw_button(screen, btn_nav_stop, "STOP [S]", small_font, (85, 36, 42))
+                    center_bg = (36, 92, 135) if is_panned else (30, 42, 58)
+                    draw_button(screen, btn_nav_center, "CENTER [C]", small_font, center_bg)
+                    draw_button(screen, btn_nav_menu, "MENU [ESC]", small_font, (38, 50, 68))
 
             # 6. הערכת תקציב חומרה לכל טיק
             substep_measured_ms = {
@@ -900,7 +967,7 @@ def main():
 
             apply_brightness_overlay(screen, fsm.brightness_pct)
             # draw charger button highlight if in SAFE_MODE
-            if fsm.state == SystemState.SAFE_MODE:
+            if fsm.power_level == PowerLevel.SAFE_MODE:
                 draw_button(
                     screen,
                     btn_charger,

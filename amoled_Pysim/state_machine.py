@@ -6,16 +6,14 @@ class SystemState(Enum):
     MAIN_MENU = "MAIN_MENU"
     NAV_RECORDING = "NAV_RECORDING"
     SETTINGS = "SETTINGS"
-    LOW_POWER = "LOW_POWER"
-    SAFE_MODE = "SAFE_MODE"
     FIRMWARE_UPDATE = "FIRMWARE_UPDATE"
     ERROR = "ERROR"
 
 
-class LowPowerSubMode(Enum):
-    NONE = "NONE"
-    AUTO = "AUTO"
-    MANUAL = "MANUAL"
+class PowerLevel(Enum):
+    NORMAL = "NORMAL"
+    LOW_POWER = "LOW_POWER"
+    SAFE_MODE = "SAFE_MODE"
 
 
 class NavSubState(Enum):
@@ -26,26 +24,34 @@ class NavSubState(Enum):
 
 class NavigationStateMachine:
     """
-    מכונת מצבים נקייה ומוכנה לתרגום ל-.ino עבור מחשבון הניווט.
+    מכונת מצבים נקייה עם הפרדה בין מצב תפעולי (SystemState) לרמת הספק (PowerLevel).
     """
+
+    LOW_POWER_ENTER_PCT: float = 20.0
+    LOW_POWER_EXIT_PCT: float = 35.0
+    LOW_POWER_MIN_BRIGHTNESS_PCT: int = 20
+    SAFE_MODE_ENTER_VOLT: float = 2.4
 
     def __init__(self, boot_duration_sec: float = 1.0):
         self.boot_duration_sec = boot_duration_sec
         self.state = SystemState.POWER_ON
         self.prev_state = SystemState.MAIN_MENU
+        self.power_level = PowerLevel.NORMAL
         self.nav_substate = NavSubState.IDLE_NAV
         self._nav_substate_before_menu = NavSubState.IDLE_NAV
 
         # מצבי תפעול בתוך NAV_RECORDING
         self.pan_active = False
         self.pan_offset_px = [0.0, 0.0]  # [dx_px, dy_px]
-        self.brightness_pct = 100        # 20%..100% לחיסכון בסוללה
+        self.brightness_pct = 100        # 0%..100%
         self._user_brightness_pct = self.brightness_pct
+        self._manual_brightness_in_low_power = False
+        self._brightness_step_dir = 1
         self._auto_low_power_active = False
 
         # סטטוס ותקלות
         self.boot_elapsed_sec = 0.0
-        self.recorded_points = []        # רשימת אינדקסים של נקודות שהוקלטו בסשן הנוכחי
+        self.recorded_points = []
         self.session_counter = 1
         self.error_message = ""
         self.firmware_progress_pct = 0
@@ -80,8 +86,6 @@ class NavigationStateMachine:
             if self.nav_substate == NavSubState.RECORDING:
                 self.nav_substate = NavSubState.PAUSED
             self.firmware_progress_pct = 0
-        elif new_state == SystemState.LOW_POWER:
-            pass
         elif new_state == SystemState.ERROR:
             if self.nav_substate == NavSubState.RECORDING:
                 self.nav_substate = NavSubState.PAUSED
@@ -97,32 +101,32 @@ class NavigationStateMachine:
         if target_state == self.state:
             return False
 
+        # חסימת כניסה לעדכון קושחה מתוך ניווט או כשרמת ההספק אינה NORMAL
+        if target_state == SystemState.FIRMWARE_UPDATE:
+            if self.state not in (SystemState.MAIN_MENU, SystemState.SETTINGS):
+                print(f"[FSM BLOCKED] {self.state.value} -> {target_state.value} (not allowed from {self.state.value})")
+                return False
+            if self.power_level != PowerLevel.NORMAL:
+                print(f"[FSM BLOCKED] {self.state.value} -> {target_state.value} (power_level={self.power_level.value})")
+                return False
+
         allowed = {
             SystemState.POWER_ON: {SystemState.MAIN_MENU, SystemState.ERROR},
             SystemState.MAIN_MENU: {
                 SystemState.NAV_RECORDING,
                 SystemState.SETTINGS,
                 SystemState.FIRMWARE_UPDATE,
-                SystemState.LOW_POWER,
                 SystemState.ERROR,
             },
             SystemState.NAV_RECORDING: {
                 SystemState.MAIN_MENU,
                 SystemState.SETTINGS,
-                SystemState.LOW_POWER,
                 SystemState.ERROR,
             },
             SystemState.SETTINGS: {
                 SystemState.MAIN_MENU,
                 SystemState.NAV_RECORDING,
                 SystemState.FIRMWARE_UPDATE,
-                SystemState.LOW_POWER,
-                SystemState.ERROR,
-            },
-            SystemState.LOW_POWER: {
-                SystemState.MAIN_MENU,
-                SystemState.NAV_RECORDING,
-                SystemState.SETTINGS,
                 SystemState.ERROR,
             },
             SystemState.FIRMWARE_UPDATE: {
@@ -134,14 +138,6 @@ class NavigationStateMachine:
                 SystemState.MAIN_MENU,
                 SystemState.POWER_ON,
             },
-            SystemState.SAFE_MODE: {
-                SystemState.MAIN_MENU,
-                SystemState.NAV_RECORDING,
-                SystemState.SETTINGS,
-                SystemState.LOW_POWER,
-                SystemState.ERROR,
-            },  
-                      
         }
 
         if target_state not in allowed.get(self.state, set()):
@@ -150,8 +146,7 @@ class NavigationStateMachine:
 
         old = self.state
         self._on_exit_state(old, target_state)
-        if target_state != SystemState.LOW_POWER:
-            self.prev_state = old
+        self.prev_state = old
         self.state = target_state
         self._on_enter_state(target_state, from_state=old)
         note = f" ({reason})" if reason else ""
@@ -164,11 +159,13 @@ class NavigationStateMachine:
             if self.boot_elapsed_sec >= self.boot_duration_sec:
                 self.transition_to(SystemState.MAIN_MENU, "Boot OK")
         elif self.state == SystemState.FIRMWARE_UPDATE:
+            if self.power_level != PowerLevel.NORMAL:
+                self.transition_to(SystemState.MAIN_MENU, "Battery below normal during FW update")
+                return
             if self.firmware_progress_pct < 100:
                 self.firmware_progress_pct = min(100, self.firmware_progress_pct + int(dt_sec * 35))
 
     def handle_event(self, event_type: str, payload: dict | None = None) -> bool:
-        """ממשק אירועים דטרמיניסטי עבור תור הפקודות והסימולטור המודולרי."""
         payload = payload or {}
         if event_type == "TICK":
             self.update(float(payload.get("dt_sec", 0.0)))
@@ -255,14 +252,33 @@ class NavigationStateMachine:
             print("[NAV] Map RECENTERED on rider")
 
     def cycle_brightness(self):
-        levels = [100, 70, 40, 20]
-        try:
+        levels = [20, 40, 70, 100]
+        if self.brightness_pct not in levels:
+            next_pct = levels[0]
+            self._brightness_step_dir = 1
+        else:
             idx = levels.index(self.brightness_pct)
-            self.brightness_pct = levels[(idx + 1) % len(levels)]
-        except ValueError:
-            self.brightness_pct = 100
-        self._user_brightness_pct = self.brightness_pct
-        print(f"[DISPLAY] Brightness set to {self.brightness_pct}%")
+            if idx >= len(levels) - 1:
+                self._brightness_step_dir = -1
+            elif idx <= 0:
+                self._brightness_step_dir = 1
+            next_pct = levels[idx + self._brightness_step_dir]
+
+        self._user_brightness_pct = next_pct
+
+        if self.power_level == PowerLevel.SAFE_MODE:
+            self.brightness_pct = 0
+        elif self.power_level == PowerLevel.LOW_POWER:
+            self.brightness_pct = next_pct
+            self._manual_brightness_in_low_power = True
+            self._auto_low_power_active = False
+        else:
+            self.brightness_pct = next_pct
+
+        print(
+            f"[DISPLAY] Brightness set to {self.brightness_pct}% "
+            f"(user={self._user_brightness_pct}%, power={self.power_level.value})"
+        )
 
     def trigger_error(self, msg: str):
         self.error_message = msg
@@ -272,35 +288,6 @@ class NavigationStateMachine:
         if self.state == SystemState.ERROR:
             self.error_message = ""
             self.transition_to(SystemState.MAIN_MENU, "Recovered")
-
-    LOW_POWER_ENTER_PCT: float = 20.0
-    LOW_POWER_EXIT_PCT: float = 50.0
-    LOW_POWER_MIN_BRIGHTNESS_PCT: int = 20
-    SAFE_MODE_VOLTAGE_V: float = 2.0
-
-    def cycle_brightness(self):
-        levels = [100, 70, 40, 20]
-        try:
-            idx = levels.index(self.brightness_pct)
-            self.brightness_pct = levels[(idx + 1) % len(levels)]
-        except ValueError:
-            self.brightness_pct = 100
-        self._user_brightness_pct = self.brightness_pct
-        if self.state == SystemState.LOW_POWER:
-            self._auto_low_power_active = False
-        print(f"[DISPLAY] Brightness set to {self.brightness_pct}%")
-
-    def _restore_prev_state(self) -> SystemState:
-        if self.prev_state not in (
-            None,
-            SystemState.POWER_ON,
-            SystemState.LOW_POWER,
-            SystemState.SAFE_MODE,
-            SystemState.FIRMWARE_UPDATE,
-            SystemState.ERROR,
-        ):
-            return self.prev_state
-        return SystemState.MAIN_MENU
 
     def update_battery_logic(
         self,
@@ -312,73 +299,71 @@ class NavigationStateMachine:
         voltage_v = float(battery_voltage_v)
         has_charger = bool(charger_connected)
         prev_brightness = self.brightness_pct
-        prev_state = self.state
-        state_changed = False
+        prev_level = self.power_level
 
-        if self.state == SystemState.SAFE_MODE:
+        # 1. בדיקת מצב חירום SAFE_MODE (< 2.0V ללא מטען)
+        if (not has_charger) and (voltage_v < self.SAFE_MODE_ENTER_VOLT):
+            if self.power_level != PowerLevel.SAFE_MODE:
+                if self.power_level != PowerLevel.LOW_POWER:
+                    self._user_brightness_pct = self.brightness_pct
+                self.power_level = PowerLevel.SAFE_MODE
+                print(f"[PWR] -> SAFE_MODE (V={voltage_v:.2f}V < {self.SAFE_MODE_ENTER_VOLT:.1f}V)")
             self.brightness_pct = 0
-            if voltage_v >= self.SAFE_MODE_VOLTAGE_V:
-                target = self._restore_prev_state()
-                moved = self.transition_to(
-                    target,
-                    f"Voltage {voltage_v:.2f}V >= {self.SAFE_MODE_VOLTAGE_V:.2f}V (exit SAFE_MODE)",
-                )
-                if moved:
-                    state_changed = True
-                    self.brightness_pct = self._user_brightness_pct
-                    if has_charger and pct < self.LOW_POWER_ENTER_PCT:
-                        self._auto_low_power_active = False
             return {
-                "state_changed": state_changed or (self.state != prev_state),
+                "power_changed": self.power_level != prev_level,
                 "brightness_changed": self.brightness_pct != prev_brightness,
                 "brightness_pct": self.brightness_pct,
-                "low_power_active": self.state == SystemState.LOW_POWER,
-                "safe_mode_active": self.state == SystemState.SAFE_MODE,
+                "power_level": self.power_level,
             }
 
-        if voltage_v < self.SAFE_MODE_VOLTAGE_V:
-            self.brightness_pct = 0
-            if self.state != SystemState.SAFE_MODE:
-                moved = self.transition_to(
-                    SystemState.SAFE_MODE,
-                    f"Voltage {voltage_v:.2f}V < {self.SAFE_MODE_VOLTAGE_V:.2f}V (SAFE_MODE)",
-                )
-                state_changed = moved
-            return {
-                "state_changed": state_changed or (self.state != prev_state),
-                "brightness_changed": self.brightness_pct != prev_brightness,
-                "brightness_pct": self.brightness_pct,
-                "low_power_active": False,
-                "safe_mode_active": self.state == SystemState.SAFE_MODE,
-            }
-
-        if self.state != SystemState.LOW_POWER:
-            if (not has_charger) and (pct < self.LOW_POWER_ENTER_PCT):
-                self._user_brightness_pct = self.brightness_pct
-                moved = self.transition_to(
-                    SystemState.LOW_POWER,
-                    f"Battery {pct:.1f}% < {self.LOW_POWER_ENTER_PCT:.0f}% without charger",
-                )
+        # יציאה מ-SAFE_MODE -> קודם ל-LOW_POWER אם מתחת להיסטרזיס / נמוך ללא מטען, ורק אז ל-NORMAL
+        if self.power_level == PowerLevel.SAFE_MODE:
+            if has_charger and (pct >= self.LOW_POWER_EXIT_PCT):
+                self.power_level = PowerLevel.NORMAL
+                self._auto_low_power_active = False
+                self._manual_brightness_in_low_power = False
+                self.brightness_pct = self._user_brightness_pct
+                print(f"[PWR] Exit SAFE_MODE -> NORMAL (V={voltage_v:.2f}V, pct={pct:.1f}%, CHG={has_charger})")
+            else:
+                self.power_level = PowerLevel.LOW_POWER
                 self._auto_low_power_active = True
-                if self.brightness_pct != self.LOW_POWER_MIN_BRIGHTNESS_PCT:
-                    self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
-                state_changed = moved
+                self._manual_brightness_in_low_power = False
+                self._brightness_step_dir = 1
+                self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
+                self._user_brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
+                print(f"[PWR] Exit SAFE_MODE -> LOW_POWER (V={voltage_v:.2f}V, pct={pct:.1f}%, CHG={has_charger})")
+            return {
+                "power_changed": self.power_level != prev_level,
+                "brightness_changed": self.brightness_pct != prev_brightness,
+                "brightness_pct": self.brightness_pct,
+                "power_level": self.power_level,
+            }
+
+        # 2. ניהול LOW_POWER (< 20% ללא מטען; יציאה בחיבור מטען ו-pct >= LOW_POWER_EXIT_PCT)
+        if self.power_level == PowerLevel.LOW_POWER:
+            if has_charger and (self._auto_low_power_active and pct >= self.LOW_POWER_EXIT_PCT):
+                self.power_level = PowerLevel.NORMAL
+                self._auto_low_power_active = False
+                self._manual_brightness_in_low_power = False
+                self.brightness_pct = self._user_brightness_pct
+                print(f"[PWR] LOW_POWER -> NORMAL (pct={pct:.1f}%, CHG={has_charger})")
+            elif self._manual_brightness_in_low_power:
+                self._auto_low_power_active = False
+                self.brightness_pct = self._user_brightness_pct
+            else:
+                self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
         else:
-            if self._auto_low_power_active and pct >= self.LOW_POWER_EXIT_PCT:
-                target = self._restore_prev_state()
-                moved = self.transition_to(
-                    target,
-                    f"Battery {pct:.1f}% >= {self.LOW_POWER_EXIT_PCT:.0f}% (exit LOW_POWER)",
-                )
-                if moved:
-                    state_changed = True
-                    self._auto_low_power_active = False
-                    self.brightness_pct = self._user_brightness_pct
+            if (not has_charger) and (pct < self.LOW_POWER_ENTER_PCT):
+              self.power_level = PowerLevel.LOW_POWER
+              self._auto_low_power_active = True
+              self._manual_brightness_in_low_power = False
+              self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
+              self._user_brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
+              print(f"[PWR] NORMAL -> LOW_POWER (pct={pct:.1f}% < {self.LOW_POWER_ENTER_PCT:.0f}%)")
 
         return {
-            "state_changed": state_changed or (self.state != prev_state),
+            "power_changed": self.power_level != prev_level,
             "brightness_changed": self.brightness_pct != prev_brightness,
             "brightness_pct": self.brightness_pct,
-            "low_power_active": self.state == SystemState.LOW_POWER,
-            "safe_mode_active": self.state == SystemState.SAFE_MODE,
+            "power_level": self.power_level,
         }
