@@ -1,0 +1,232 @@
+import argparse
+import os
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+import numpy as np
+
+# פלטת 3 צבעים עקבית לשורת המידע התחתונה (על רקע שחור מלא #000000)
+COL_DIST = (251, 191, 36, 255)        # זהב / ענבר (#FBBF24) - מרחק (km)
+COL_SPD  = (34, 211, 238, 255)        # טורקיז / ציאן (#22D3EE) - מהירות (km/h)
+COL_ELEV = (52, 211, 153, 255)        # ירוק מנטה / אמרלד (#34D399) - טיפוס מצטבר (+m)
+COL_UNIT = (163, 177, 198, 255)       # יחידות מידה
+COL_ORI_ACTIVE = (125, 211, 252, 255) # כחול בהיר (#7DD3FC) - בורר כיוון מפה (HU / NU)
+
+
+def _find_ttf_font(bold: bool = True) -> str | None:
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def _load_scaled_font(size: int, bold: bool = True):
+    path = _find_ttf_font(bold=bold)
+    if path:
+        return ImageFont.truetype(path, size=size)
+    return ImageFont.load_default()
+
+
+def draw_gear_icon(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    outer_r: int = 10,
+    inner_r: int = 6,
+    hole_r: int = 2,
+    teeth: int = 8,
+    color=(255, 255, 255, 255),
+) -> None:
+    for i in range(teeth):
+        ang = np.deg2rad(i * (360.0 / teeth))
+        tx = cx + int((outer_r + 1) * np.cos(ang))
+        ty = cy + int((outer_r + 1) * np.sin(ang))
+        draw.rectangle([(tx - 2, ty - 2), (tx + 2, ty + 2)], fill=color)
+    draw.ellipse([(cx - outer_r, cy - outer_r), (cx + outer_r, cy + outer_r)], outline=color, width=2)
+    draw.ellipse([(cx - inner_r, cy - inner_r), (cx + inner_r, cy + inner_r)], fill=(0, 0, 0, 255), outline=color, width=1)
+    draw.ellipse([(cx - hole_r, cy - hole_r), (cx + hole_r, cy + hole_r)], fill=color)
+
+
+def draw_map_orientation_icon(
+    draw: ImageDraw.ImageDraw,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    map_orientation: str = "HEAD_UP",
+    color=COL_ORI_ACTIVE,
+) -> None:
+    """
+    מצייר את בורר כיוון המפה בשורה העליונה (REQ-UI-18):
+    - HEAD_UP: אייקון חץ כיוון קדמי למעלה.
+    - NORTH_UP: אייקון מצפן עם מחט צפון.
+    """
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=4,
+        fill=(15, 23, 42, 255),
+        outline=(71, 85, 105, 255),
+        width=1,
+    )
+    cx = (x0 + x1) // 2
+    cy = (y0 + y1) // 2
+
+    if map_orientation == "NORTH_UP":
+        r = 8
+        draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], outline=color, width=1)
+        draw.polygon([(cx, cy - r + 2), (cx - 3, cy), (cx + 3, cy)], fill=(239, 68, 68, 255))
+        draw.polygon([(cx, cy + r - 2), (cx - 3, cy), (cx + 3, cy)], fill=(203, 213, 225, 255))
+        draw.ellipse([(cx - 1, cy - 1), (cx + 1, cy + 1)], fill=(255, 255, 255, 255))
+    else:
+        tip_y = y0 + 5
+        tail_y = y1 - 5
+        head_base_y = y0 + 12
+        draw.line([(cx, tip_y), (cx, tail_y)], fill=color, width=2)
+        draw.polygon([(cx, tip_y), (cx - 6, head_base_y), (cx + 6, head_base_y)], fill=color)
+
+
+def render_amoled_hud(
+    map_img: Image.Image,
+    gps_status: str = "GREEN_FIX",         # "GREEN_FIX" | "YELLOW_IMU" | "RED_NO_FIX"
+    batt_pct: int = 84,
+    charging: bool = False,
+    map_orientation: str = "HEAD_UP",    # "HEAD_UP" (חץ) | "NORTH_UP" (מצפן)
+    rec_state: str = "REC",               # "REC" | "PAUSE" | "IDLE" (ב-IDLE לא מוצגת תגית הקלטה)
+    distance_km: float = 18.4,
+    speed_kmh: float = 24.6,
+    elev_gain_m: int = 340,
+    draw_center_box: bool = False,
+) -> Image.Image:
+    width, height = 368, 448
+    canvas = ImageOps.fit(map_img.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
+    draw = ImageDraw.Draw(canvas, "RGBA")
+
+    f_top_bold = _load_scaled_font(12, bold=True)
+    f_top_sm = _load_scaled_font(11, bold=True)
+    f_bot_num = _load_scaled_font(15, bold=True)
+    f_bot_unit = _load_scaled_font(12, bold=True)
+
+    # 1. שורה עליונה קבועה (y: 0..36) - שחור מלא (#000000) לחיסכון ב-AMOLED
+    top_h = 36
+    draw.rectangle([(0, 0), (width, top_h)], fill=(0, 0, 0, 255))
+    draw.line([(0, top_h), (width, top_h)], fill=(51, 65, 85, 255), width=1)
+
+    draw.text((8, 12), "BRT", fill=(203, 213, 225, 255), font=f_top_sm)
+    draw.text((340, 12), "ZM", fill=(203, 213, 225, 255), font=f_top_sm)
+
+    # סוללה (x: 52..114)
+    batt_clamped = max(0, min(100, batt_pct))
+    if batt_clamped > 25:
+        batt_col = (34, 197, 94, 255)
+    elif batt_clamped > 12:
+        batt_col = (234, 179, 8, 255)
+    else:
+        batt_col = (239, 68, 68, 255)
+
+    draw.rectangle([(52, 11), (72, 25)], outline=(241, 245, 249, 255), width=2)
+    draw.rectangle([(72, 15), (75, 21)], fill=(241, 245, 249, 255))
+    fill_w = max(2, int(14 * batt_clamped / 100))
+    draw.rectangle([(55, 14), (55 + fill_w, 22)], fill=batt_col)
+    chg_suffix = "+" if charging else ""
+    draw.text((78, 12), f"{batt_clamped}%{chg_suffix}", fill=(255, 255, 255, 255), font=f_top_bold)
+
+    # חיווי GPS תלת-מצבי (x: 118..190)
+    gps_lookup = {
+        "GREEN_FIX": ((34, 197, 94, 255), "GPS"),
+        "YELLOW_IMU": ((234, 179, 8, 255), "IMU"),
+        "RED_NO_FIX": ((239, 68, 68, 255), "NO-GPS"),
+    }
+    gps_col, gps_txt = gps_lookup.get(gps_status, ((239, 68, 68, 255), "NO-GPS"))
+    draw.ellipse([(118, 12), (130, 24)], fill=gps_col)
+    draw.text((134, 12), gps_txt, fill=gps_col, font=f_top_bold)
+
+    # פקד מגע ותצוגה חדש: כיוון מפה ליד ה-GPS (x: 196..234, y: 4..32) — חץ (HEAD_UP) / מצפן (NORTH_UP)
+    draw_map_orientation_icon(draw, x0=196, y0=4, x1=234, y1=32, map_orientation=map_orientation)
+
+    # תגית מצב הקלטה - מוצגת רק ב-REC או PAUSE (לא ב-IDLE)
+    if rec_state in ("REC", "PAUSE"):
+        rec_col = (239, 68, 68, 255) if rec_state == "REC" else (234, 179, 8, 255)
+        draw.rounded_rectangle([(244, 8), (308, 28)], radius=4, fill=(18, 18, 20, 255), outline=rec_col, width=2)
+        draw.text((251, 11), rec_state, fill=rec_col, font=f_top_sm)
+
+    # 2. שורה תחתונה קבועה (y: 408..448) - שחור מלא (#000000) + אייקון גלגל שיניים + 3 צבעים
+    bot_y = 408
+    draw.rectangle([(0, bot_y), (width, height)], fill=(0, 0, 0, 255))
+    draw.line([(0, bot_y), (width, bot_y)], fill=(51, 65, 85, 255), width=1)
+
+    draw.rectangle([(6, 412), (62, 444)], outline=(100, 116, 139, 255), width=1)
+    draw_gear_icon(draw, cx=34, cy=428, outer_r=10, inner_r=6, hole_r=2, teeth=8, color=(255, 255, 255, 255))
+    draw.line([(68, 413), (68, 443)], fill=(51, 65, 85, 255), width=1)
+
+    # מרחק -> זהב/ענבר
+    draw.text((74, 419), f"{distance_km:.1f}", fill=COL_DIST, font=f_bot_num)
+    draw.text((116, 422), "km", fill=COL_UNIT, font=f_bot_unit)
+    draw.line([(139, 416), (139, 440)], fill=(51, 65, 85, 255), width=1)
+
+    # מהירות -> טורקיז/ציאן
+    draw.text((147, 419), f"{speed_kmh:.1f}", fill=COL_SPD, font=f_bot_num)
+    draw.text((189, 422), "km/h", fill=COL_UNIT, font=f_bot_unit)
+    draw.line([(224, 416), (224, 440)], fill=(51, 65, 85, 255), width=1)
+
+    # טיפוס מצטבר -> ירוק אמרלד
+    draw.text((232, 419), f"+{elev_gain_m}", fill=COL_ELEV, font=f_bot_num)
+    draw.text((274, 422), "m", fill=COL_UNIT, font=f_bot_unit)
+
+    if draw_center_box:
+        draw.rectangle([(134, 174), (234, 274)], outline=(37, 99, 235, 220), width=1)
+
+    return canvas
+
+
+def _build_sample_map(width: int = 368, height: int = 448) -> Image.Image:
+    img = Image.new("RGB", (width, height), (28, 36, 46))
+    draw = ImageDraw.Draw(img)
+    for x in range(0, width, 32):
+        draw.line([(x, 0), (x, height)], fill=(40, 52, 66), width=1)
+    for y in range(0, height, 32):
+        draw.line([(0, y), (width, y)], fill=(40, 52, 66), width=1)
+    draw.line([(40, 380), (140, 260), (250, 210), (330, 90)], fill=(96, 165, 250), width=4)
+    return img
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Preview AMOLED 1.8 HUD with Head-Up / North-Up toggle")
+    parser.add_argument("--map", type=str, default="", help="Optional path to a map image file")
+    parser.add_argument("--out", type=str, default="hud_preview_hu_nu.png", help="Output preview PNG path")
+    parser.add_argument("--no-show", action="store_true", help="Save image without calling Image.show()")
+    args = parser.parse_args()
+
+    if args.map and os.path.exists(args.map):
+        base_map = Image.open(args.map)
+    else:
+        base_map = _build_sample_map()
+
+    left_hu = render_amoled_hud(
+        base_map,
+        gps_status="GREEN_FIX",
+        batt_pct=84,
+        map_orientation="HEAD_UP",
+        rec_state="REC",
+        draw_center_box=True,
+    )
+    right_nu = render_amoled_hud(
+        base_map,
+        gps_status="YELLOW_IMU",
+        batt_pct=19,
+        map_orientation="NORTH_UP",
+        rec_state="PAUSE",
+        draw_center_box=False,
+    )
+
+    gap = 16
+    combined = Image.new("RGB", (368 * 2 + gap, 448), (15, 23, 42))
+    combined.paste(left_hu, (0, 0))
+    combined.paste(right_nu, (368 + gap, 0))
+    combined.save(args.out)
+    print(f"Saved preview to: {os.path.abspath(args.out)}")
+
+    if not args.no_show:
+        combined.show()
