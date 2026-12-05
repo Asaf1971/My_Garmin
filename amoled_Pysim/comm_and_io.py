@@ -201,6 +201,22 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
     for key in required_keys:
         if key not in payload or payload[key] is None:
             return GuardResult(GuardStatus.INVALID_PAYLOAD, reason=f"Missing required field: {key}")
+        value = payload[key]
+        expected_type = UI_EVENT_PAYLOAD_SCHEMAS[event.event_type][key]
+        if expected_type is int and key in ("pct", "brightness_pct", "zoom", "hold_ms"):
+            valid_type = (
+                not isinstance(value, bool)
+                and isinstance(value, (int, float))
+            )
+        elif expected_type is int:
+            valid_type = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            valid_type = isinstance(value, expected_type)
+        if not valid_type:
+            return GuardResult(
+                GuardStatus.INVALID_PAYLOAD,
+                reason=f"Invalid type for field: {key}",
+            )
 
     # ברירות מחדל מ-Message_Contracts
     if event.event_type == UiEventType.OPEN_OVERLAY and payload.get("timeout_ms") is None:
