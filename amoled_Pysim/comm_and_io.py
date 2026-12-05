@@ -12,6 +12,8 @@ from geopy.distance import geodesic
 from enum import Enum
 from typing import Any
 
+# --- UI -> Core Input Events & Payload Schemas (MSG-IN-01..14 / BL-06) ---
+# הגדרות אלו נוגעות להודעות קלט מהתצוגה אל הליבה (UI -> Core) בלבד (כולל TOGGLE_MAP_ORIENTATION / REQ-UI-18).
 
 class OverlayType(str, Enum):
     NONE = "NONE"
@@ -40,14 +42,289 @@ class UiEventType(str, Enum):
     MAP_RECENTER = "MAP_RECENTER"                 # MSG-IN-12
     OPEN_SETTINGS = "OPEN_SETTINGS"               # MSG-IN-13
     TOGGLE_MAP_ORIENTATION = "TOGGLE_MAP_ORIENTATION"  # MSG-IN-14 (REQ-UI-18)
-
-
+    
 @dataclass
 class UiEvent:
     event_type: UiEventType
     timestamp_ms: int = 0
     payload: dict[str, Any] = field(default_factory=dict)
 
+UI_EVENT_PAYLOAD_SCHEMAS: dict[UiEventType, dict[str, type]] = {
+    UiEventType.BTN_TOP_SHORT: {
+        "timestamp_ms": int,
+        "active_overlay": OverlayType,
+    },
+    UiEventType.BTN_TOP_LONG: {
+        "timestamp_ms": int,
+        "hold_ms": int,
+    },
+    UiEventType.BTN_BOTTOM_SHORT: {
+        "timestamp_ms": int,
+        "active_overlay": OverlayType,
+    },
+    UiEventType.BTN_BOTTOM_LONG: {
+        "timestamp_ms": int,
+        "hold_ms": int,
+    },
+    UiEventType.OPEN_OVERLAY: {
+        "overlay": OverlayType,
+        "timeout_ms": int,
+    },
+    UiEventType.CLOSE_OVERLAY: {
+        "reason": CloseOverlayReason,
+    },
+    UiEventType.OVERLAY_STEP_UP: {
+        "target": OverlayType,
+        "step": int,
+    },
+    UiEventType.OVERLAY_STEP_DOWN: {
+        "target": OverlayType,
+        "step": int,
+    },
+    UiEventType.SET_BRIGHTNESS_PCT: {
+        "pct": int,
+    },
+    UiEventType.SET_ZOOM_LEVEL: {
+        "zoom": int,
+    },
+    UiEventType.MAP_PAN_DELTA: {
+        "dx_px": int,
+        "dy_px": int,
+    },
+    UiEventType.MAP_RECENTER: {
+        "timestamp_ms": int,
+    },
+    UiEventType.OPEN_SETTINGS: {
+        "timestamp_ms": int,
+    },
+    UiEventType.TOGGLE_MAP_ORIENTATION: {
+        "timestamp_ms": int,
+    },
+}
+
+# --- Input Guard, Routing & I/O Boundary (BL-08) ---
+# שכבת ולידציה (Guard), נירמול פרמטרים ודחיית קלט לא תקין/חסום-מצב ללא קריסה.
+
+BRIGHTNESS_MIN_PCT: int = 0
+BRIGHTNESS_MAX_PCT: int = 100
+ZOOM_MIN_LEVEL: int = 11
+ZOOM_MAX_LEVEL: int = 16
+LONG_PRESS_MIN_MS: int = 1000
+DEFAULT_OVERLAY_TIMEOUT_MS: int = 3000
+DEFAULT_OVERLAY_STEP: int = 1
+
+
+class GuardStatus(str, Enum):
+    OK = "OK"
+    IGNORED_IN_STATE = "IGNORED_IN_STATE"
+    INVALID_PAYLOAD = "INVALID_PAYLOAD"
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    status: GuardStatus
+    event: UiEvent | None = None
+    reason: str = ""
+
+    @property
+    def accepted(self) -> bool:
+        return self.status == GuardStatus.OK and self.event is not None
+
+# --- Input Guard, Routing & I/O Boundary (BL-08) Start ---
+# שכבת ולידציה (Guard), קוואנטיזציה לבהירות/זום ודחיית קלט לא תקין/חסום-מצב ללא קריסה.
+
+BRIGHTNESS_MIN_PCT: int = 0
+BRIGHTNESS_MAX_PCT: int = 100
+BRIGHTNESS_LEVELS_PCT: tuple[int, ...] = (5, 20, 40, 60, 80, 100)
+LOW_POWER_BRIGHTNESS_PCT: int = 20
+SAFE_MODE_BRIGHTNESS_PCT: int = 5
+
+# # TODO (BL-08 / ALIGN): לוודא מול zoom_idx / OSM z=11..16 ב-sim_modular ו-nav_core
+ZOOM_MIN_LEVEL: int = 11
+ZOOM_MAX_LEVEL: int = 16
+
+LONG_PRESS_MIN_MS: int = 1000
+DEFAULT_OVERLAY_TIMEOUT_MS: int = 3000
+DEFAULT_OVERLAY_STEP: int = 1
+
+
+class GuardStatus(str, Enum):
+    OK = "OK"
+    IGNORED_IN_STATE = "IGNORED_IN_STATE"
+    INVALID_PAYLOAD = "INVALID_PAYLOAD"
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    status: GuardStatus
+    event: UiEvent | None = None
+    reason: str = ""
+
+    @property
+    def accepted(self) -> bool:
+        return self.status == GuardStatus.OK and self.event is not None
+
+
+LONG_PRESS_EVENT_TYPES: set[UiEventType] = {
+    ev for ev in UiEventType if "LONG" in ev.name
+}
+
+# # TODO (BL-08 / ALIGN): לוודא שמות מצבי המפה/מסך מול SystemState / NavSubState ב-state_machine
+MAP_ACTIVE_STATES: set[str] = {"IDLE_NAV", "NAV_RECORDING", "NAV_PAUSED"}
+
+
+def quantize_brightness_pct(raw_val: object) -> tuple[bool, int]:
+    """ממיר ערך רציף או דיסקרטי למדרגה הקרובה מתוך BRIGHTNESS_LEVELS_PCT (ללא לוגיקה)."""
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return False, BRIGHTNESS_LEVELS_PCT[0]
+    clamped = max(BRIGHTNESS_MIN_PCT, min(BRIGHTNESS_MAX_PCT, float(raw_val)))
+    nearest = min(BRIGHTNESS_LEVELS_PCT, key=lambda lvl: (abs(lvl - clamped), lvl))
+    return True, int(nearest)
+
+
+def _clamp_int(val: object, low: int, high: int) -> tuple[bool, int]:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False, low
+    clamped = max(low, min(high, int(round(val))))
+    return True, clamped
+
+
+def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResult:
+    """מאמת אירוע קלט מול חוזה ההודעה, מנרמל ערכים ומסנן קלט חסום-מצב ללא קריסה."""
+    if not isinstance(event, UiEvent) or not isinstance(event.event_type, UiEventType):
+        return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid UiEvent instance or type")
+
+    payload = dict(event.payload) if isinstance(event.payload, dict) else {}
+
+    # # TODO (BL-08 / ALIGN): לוודא תאימות שמות שדות ב-UI_EVENT_PAYLOAD_SCHEMAS מול MSG-IN-01..14
+    required_keys = UI_EVENT_PAYLOAD_SCHEMAS.get(event.event_type, ())
+    for key in required_keys:
+        if key not in payload or payload[key] is None:
+            return GuardResult(GuardStatus.INVALID_PAYLOAD, reason=f"Missing required field: {key}")
+
+    # ברירות מחדל מ-Message_Contracts
+    if event.event_type == UiEventType.OPEN_OVERLAY and payload.get("timeout_ms") is None:
+        payload["timeout_ms"] = DEFAULT_OVERLAY_TIMEOUT_MS
+    if event.event_type in (UiEventType.OVERLAY_STEP_UP, UiEventType.OVERLAY_STEP_DOWN) and payload.get("step") is None:
+        payload["step"] = DEFAULT_OVERLAY_STEP
+
+    # אכיפת סף לחיצה ארוכה (>= 1000ms)
+    if event.event_type in LONG_PRESS_EVENT_TYPES:
+        hold_ms = payload.get("hold_ms")
+        if isinstance(hold_ms, bool) or not isinstance(hold_ms, (int, float)):
+            return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid hold_ms for long press")
+        if hold_ms < LONG_PRESS_MIN_MS:
+            return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Hold duration {hold_ms}ms < {LONG_PRESS_MIN_MS}ms")
+
+    # קוואנטיזציה של בהירות רציפה/דיסקרטית למדרגות [5, 20, 40, 60, 80, 100]
+    for b_key in ("brightness_pct", "pct"):
+        if b_key in payload:
+            ok, b_level = quantize_brightness_pct(payload[b_key])
+            if not ok:
+                return GuardResult(GuardStatus.INVALID_PAYLOAD, reason=f"Invalid {b_key}")
+            payload[b_key] = b_level
+
+    # Clamp לזום לפי טווח היעד (11..16)
+    if "zoom" in payload:
+        ok, z = _clamp_int(payload["zoom"], ZOOM_MIN_LEVEL, ZOOM_MAX_LEVEL)
+        if not ok:
+            return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid zoom")
+        payload["zoom"] = z
+
+    # סינון קלט שאינו רלוונטי/חסום במצב הנוכחי ללא קריסה
+    if "PAN" in event.event_type.name and current_state not in MAP_ACTIVE_STATES:
+        return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Map pan ignored in state {current_state}")
+
+    normalized_event = UiEvent(
+        event_type=event.event_type,
+        payload=payload,
+        timestamp_ms=event.timestamp_ms,
+    )
+    return GuardResult(GuardStatus.OK, event=normalized_event)
+
+# --- Guard, Routing & I/O Boundary End ---
+
+#--- UI Event Router & Core Command Translation (BL-08 / TASK-11) Start---
+# ניתוב אירועי UI דרך ה-Guard ותרגומם לפקודות ליבה מוכנות לתור.
+
+class RouteStatus(str, Enum):
+    ROUTED = "ROUTED"
+    IGNORED = "IGNORED"
+    REJECTED = "REJECTED"
+
+
+@dataclass(frozen=True)
+class RouteResult:
+    status: RouteStatus
+    command_type: str | None = None
+    payload: dict | None = None
+    reason: str = ""
+
+    @property
+    def routed(self) -> bool:
+        return self.status == RouteStatus.ROUTED and self.command_type is not None
+
+
+# # TODO (BL-08 / ALIGN): לוודא מיפוי שמות פקודות מול cmd_queue / fsm.handle_event ב-sim_modular ו-state_machine
+UI_TO_CORE_COMMAND_MAP: dict[str, str] = {
+    "TOGGLE_MAP_ORIENTATION": "TOGGLE_MAP_ORIENTATION",
+    "TOGGLE_RECORD": "TOGGLE_RECORD",
+    "STOP_RECORD": "STOP_RECORD",
+    "RECENTER": "RECENTER",
+    "PAN": "PAN",
+    "CYCLE_BRIGHTNESS": "CYCLE_BRIGHTNESS",
+    "SET_BRIGHTNESS": "SET_BRIGHTNESS",
+    "OPEN_OVERLAY": "OPEN_OVERLAY",
+    "CLOSE_OVERLAY": "CLOSE_OVERLAY",
+    "OVERLAY_STEP_UP": "OVERLAY_STEP_UP",
+    "OVERLAY_STEP_DOWN": "OVERLAY_STEP_DOWN",
+    "TRANSITION": "TRANSITION",
+    "RECOVER": "RECOVER",
+    "ERROR": "ERROR",
+}
+
+
+def route_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> RouteResult:
+    """מאמת אירוע דרך guard_ui_event ומתרגם אותו לפקודת ליבה מוכנה להזרקה לתור."""
+    guarded = guard_ui_event(event, current_state=current_state)
+    if guarded.status == GuardStatus.IGNORED_IN_STATE:
+        return RouteResult(RouteStatus.IGNORED, reason=guarded.reason)
+    if guarded.status != GuardStatus.OK or guarded.event is None:
+        return RouteResult(RouteStatus.REJECTED, reason=guarded.reason)
+
+    ev_name = guarded.event.event_type.name
+    cmd_type = UI_TO_CORE_COMMAND_MAP.get(ev_name, ev_name)
+    return RouteResult(
+        status=RouteStatus.ROUTED,
+        command_type=cmd_type,
+        payload=dict(guarded.event.payload),
+    )
+
+
+
+# --- Core -> UI State Snapshot (MSG-OUT-01 / BL-07) ---
+#This message is sent from the core to the UI only
+class MapOrientation(str, Enum):
+    HEAD_UP = "HEAD_UP"
+    NORTH_UP = "NORTH_UP"
+
+
+@dataclass(frozen=True)
+class RenderSnapshot:
+    state: str = "IDLE_NAV"
+    batt_pct: int = 100
+    charger_connected: bool = False
+    gps_status: str = "GREEN_FIX"          # "GREEN_FIX" | "YELLOW_IMU" | "RED_NO_FIX"
+    gps_lost_sec: float = 0.0
+    map_orientation: str = MapOrientation.HEAD_UP.value  # "HEAD_UP" | "NORTH_UP"
+    rec_state: str = "IDLE"                # "IDLE" | "REC" | "PAUSE"
+    distance_km: float = 0.0
+    speed_kmh: float = 0.0
+    elev_gain_m: float = 0.0
+    brightness_pct: int = 80
+    zoom: int = 14
+    active_overlay: OverlayType = OverlayType.NONE
+    pan_active: bool = False
 
 
 @dataclass
@@ -362,3 +639,97 @@ class TileStoreAdapter:
         if self._tile_loader_fn is not None:
             return self._tile_loader_fn(key)
         return {"tile_key": key, "status": "placeholder"}
+
+# --- I/O Sampling & Boundary Adapter (BL-08 / TASK-11) ---
+# הפרדת דגימות קלט/חיישנים והזרקה לתור הפקודות מחוץ ללולאת התצוגה.
+
+
+@dataclass
+class IoSampleInput:
+    """דגימת קלט גולמית לטיק בודד ללא תלות בספריית UI או לוגיקת מצבים."""
+
+    raw_events: list[tuple[UiEventType, dict[str, Any], int]] = field(default_factory=list)
+    voltage_v: float | None = None
+    charger_state: bool | None = None
+
+
+@dataclass(frozen=True)
+class IoTickSummary:
+    routed_count: int = 0
+    ignored_count: int = 0
+    rejected_count: int = 0
+    battery_pct: float | None = None
+    charger_connected: bool | None = None
+
+
+class IoBoundaryAdapter:
+    """מתאם מרכזי ב-comm_and_io לדגימת I/O, ניתוב אירועים והזרקה ל-DeterministicCommandQueue."""
+
+    def __init__(
+        self,
+        command_queue: DeterministicCommandQueue,
+        charger_source_fn=None,
+    ):
+        self.command_queue = command_queue
+        self.charger_source_fn = charger_source_fn
+        self.total_routed = 0
+        self.total_ignored = 0
+        self.total_rejected = 0
+
+    def sample_and_route(
+        self,
+        sample: IoSampleInput,
+        current_state: str = "IDLE_NAV",
+        sim_time_s: float = 0.0,
+    ) -> IoTickSummary:
+        routed = 0
+        ignored = 0
+        rejected = 0
+
+        # # TODO (BL-08 / ALIGN): לוודא שמות מפתחות payload ב-raw_events מול UI_EVENT_PAYLOAD_SCHEMAS
+        for ev_type, payload, ts_ms in sample.raw_events:
+            ui_ev = UiEvent(
+                event_type=ev_type,
+                timestamp_ms=int(ts_ms),
+                payload=dict(payload) if isinstance(payload, dict) else {},
+            )
+            res = route_ui_event(ui_ev, current_state=current_state)
+            if res.status == RouteStatus.ROUTED and res.command_type is not None:
+                self.command_queue.push(
+                    SimMessage(
+                        msg_type=res.command_type,
+                        payload=res.payload or {},
+                        sim_time_s=sim_time_s,
+                    )
+                )
+                routed += 1
+            elif res.status == RouteStatus.IGNORED:
+                ignored += 1
+            else:
+                rejected += 1
+
+        batt_pct = (
+            voltage_to_battery_pct(sample.voltage_v)
+            if sample.voltage_v is not None
+            else None
+        )
+        charger_conn = (
+            read_charger_connected(
+                charger_state=sample.charger_state,
+                source_fn=self.charger_source_fn,
+            )
+            if (sample.charger_state is not None or callable(self.charger_source_fn))
+            else None
+        )
+
+        self.total_routed += routed
+        self.total_ignored += ignored
+        self.total_rejected += rejected
+
+        return IoTickSummary(
+            routed_count=routed,
+            ignored_count=ignored,
+            rejected_count=rejected,
+            battery_pct=batt_pct,
+            charger_connected=charger_conn,
+        )
