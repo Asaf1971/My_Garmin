@@ -9,6 +9,47 @@ import xml.sax.saxutils as saxutils
 import gpxpy
 from geopy.distance import geodesic
 
+from enum import Enum
+from typing import Any
+
+
+class OverlayType(str, Enum):
+    NONE = "NONE"
+    BRIGHTNESS = "BRIGHTNESS"
+    ZOOM = "ZOOM"
+
+
+class CloseOverlayReason(str, Enum):
+    TIMEOUT = "TIMEOUT"
+    USER_TAP = "USER_TAP"
+    STATE_CHANGE = "STATE_CHANGE"
+
+
+class UiEventType(str, Enum):
+    BTN_TOP_SHORT = "BTN_TOP_SHORT"               # MSG-IN-01
+    BTN_TOP_LONG = "BTN_TOP_LONG"                 # MSG-IN-02
+    BTN_BOTTOM_SHORT = "BTN_BOTTOM_SHORT"         # MSG-IN-03 (Reserved in NORMAL)
+    BTN_BOTTOM_LONG = "BTN_BOTTOM_LONG"           # MSG-IN-04
+    OPEN_OVERLAY = "OPEN_OVERLAY"                 # MSG-IN-05
+    CLOSE_OVERLAY = "CLOSE_OVERLAY"               # MSG-IN-06
+    OVERLAY_STEP_UP = "OVERLAY_STEP_UP"           # MSG-IN-07
+    OVERLAY_STEP_DOWN = "OVERLAY_STEP_DOWN"       # MSG-IN-08
+    SET_BRIGHTNESS_PCT = "SET_BRIGHTNESS_PCT"     # MSG-IN-09
+    SET_ZOOM_LEVEL = "SET_ZOOM_LEVEL"             # MSG-IN-10
+    MAP_PAN_DELTA = "MAP_PAN_DELTA"               # MSG-IN-11
+    MAP_RECENTER = "MAP_RECENTER"                 # MSG-IN-12
+    OPEN_SETTINGS = "OPEN_SETTINGS"               # MSG-IN-13
+    TOGGLE_MAP_ORIENTATION = "TOGGLE_MAP_ORIENTATION"  # MSG-IN-14 (REQ-UI-18)
+
+
+@dataclass
+class UiEvent:
+    event_type: UiEventType
+    timestamp_ms: int = 0
+    payload: dict[str, Any] = field(default_factory=dict)
+
+
+
 @dataclass
 class SimMessage:
     msg_type: str
