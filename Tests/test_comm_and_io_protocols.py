@@ -1,5 +1,6 @@
 """Deterministic protocol tests for comm_and_io without UI or hardware dependencies."""
 
+import math
 import sys
 import unittest
 from dataclasses import FrozenInstanceError, fields
@@ -103,7 +104,7 @@ class MessageAndSnapshotProtocolTests(unittest.TestCase):
     def test_render_snapshot_defaults_and_frozen_fields(self):
         snapshot = comm.RenderSnapshot()
         self.assertEqual(snapshot.state, "IDLE_NAV")
-        self.assertEqual(snapshot.gps_status, "GREEN_FIX")
+        self.assertEqual(snapshot.gps_status, comm.NavGpsStatus.GPS)
         self.assertEqual(snapshot.map_orientation, comm.MapOrientation.HEAD_UP.value)
         self.assertEqual(snapshot.active_overlay, comm.OverlayType.NONE)
 
@@ -330,6 +331,283 @@ class QueueAndIoBoundaryTests(unittest.TestCase):
         self.assertTrue(comm.read_charger_connected(True))
         self.assertTrue(comm.read_charger_connected(source_fn=lambda: True))
         self.assertFalse(comm.read_charger_connected(source_fn=lambda: False))
+
+
+def valid_gps_sample(**overrides):
+    values = {
+        "source": "GPX",
+        "seq": 1,
+        "timestamp_sec": 1.0,
+        "lat": 47.0,
+        "lon": 8.0,
+        "alt_m": 500.0,
+        "speed_mps": 2.0,
+        "bearing_deg": 370.0,
+        "valid": True,
+    }
+    values.update(overrides)
+    return comm.GpsSample(**values)
+
+
+class FakeGpsReceiver:
+    def __init__(self, snapshot):
+        self.snapshot = snapshot
+
+    def get_snapshot(self):
+        return self.snapshot
+
+
+class GpsStreamingAndNavigationContractTests(unittest.TestCase):
+    def test_validate_gps_sample_rejects_invalid_values_without_raising(self):
+        invalid_samples = (
+            object(),
+            valid_gps_sample(valid=False),
+            valid_gps_sample(source="OTHER"),
+            valid_gps_sample(seq=-1),
+            valid_gps_sample(seq=True),
+            valid_gps_sample(seq="1"),
+            valid_gps_sample(timestamp_sec=-0.1),
+            valid_gps_sample(timestamp_sec=math.nan),
+            valid_gps_sample(lat=math.inf),
+            valid_gps_sample(lat=90.1),
+            valid_gps_sample(lat=-90.1),
+            valid_gps_sample(lon=math.nan),
+            valid_gps_sample(lon=180.1),
+            valid_gps_sample(lon=-180.1),
+            valid_gps_sample(speed_mps=-0.1),
+            valid_gps_sample(speed_mps=math.inf),
+            valid_gps_sample(alt_m=math.nan),
+            valid_gps_sample(bearing_deg=-math.inf),
+        )
+        for sample in invalid_samples:
+            with self.subTest(sample=sample):
+                result = comm.validate_gps_sample(sample)
+                self.assertFalse(result.accepted)
+                self.assertIsNone(result.sample)
+                self.assertTrue(result.reason)
+
+        valid = comm.validate_gps_sample(valid_gps_sample())
+        self.assertTrue(valid.accepted)
+        self.assertEqual(valid.sample.bearing_deg, 10.0)
+
+    def test_invalid_stream_samples_count_as_rejected_without_clearing_gps_loss(self):
+        receiver = FakeGpsReceiver({
+            "point": {"lat": 91.0, "lon": 8.0},
+            "seq": 1,
+        })
+        bridge = comm.UdpGpsBridge(receiver)
+        self.assertEqual(bridge.poll_samples(sim_time_s=3.0), [])
+        self.assertEqual(bridge.rejected_samples, 1)
+        self.assertEqual(bridge.packets_forwarded, 0)
+        receiver.snapshot = {
+            "point": {"lat": 47.0, "lon": 8.0},
+            "seq": 2,
+        }
+        accepted = bridge.poll_samples(sim_time_s=4.0)
+        self.assertEqual([sample.seq for sample in accepted], [2])
+        self.assertEqual(bridge.packets_forwarded, 1)
+
+        last_solution = comm.NavSolution(
+            lat=47.0,
+            lon=8.0,
+            speed_kmh=0.0,
+            heading_deg=0.0,
+            gps_status=comm.NavGpsStatus.IMU,
+            gps_lost_sec=12.5,
+        )
+        solution_guard = comm.NavSolutionGuard(last_solution)
+        tick_result = comm.validate_nav_tick_input(
+            comm.NavTickInput(
+                dt_sec=1.0,
+                sim_time_sec=4.0,
+                gps_samples=(valid_gps_sample(valid=False),),
+            )
+        )
+        self.assertTrue(tick_result.valid)
+        self.assertEqual(tick_result.rejected_samples, 1)
+        self.assertEqual(tick_result.tick_input.gps_samples, ())
+        self.assertEqual(solution_guard.last_valid.gps_lost_sec, 12.5)
+
+    def test_gpx_stream_advances_by_tick_and_obeys_loop(self):
+        points = [
+            {"lat": 47.0, "lon": 8.0},
+            {"lat": 47.1, "lon": 8.1},
+            {"lat": 47.2, "lon": 8.2},
+        ]
+        bridge = comm.GpxStreamBridge(points, tick_seconds=0.5, loop=True)
+        bridge.start(reset=True)
+
+        for dt in (0.0, -0.5, math.nan, math.inf):
+            with self.subTest(dt=dt):
+                self.assertEqual(bridge.poll_samples(dt, sim_time_sec=1.0), [])
+                self.assertEqual(bridge.current_index, 0)
+
+        first = bridge.poll_samples(0.25, sim_time_sec=1.25)
+        self.assertEqual([(sample.seq, sample.lat) for sample in first], [(1, 47.0)])
+        self.assertEqual(bridge.current_index, 0)
+
+        second = bridge.poll_samples(0.25, sim_time_sec=1.5)
+        self.assertEqual([(sample.seq, sample.lat) for sample in second], [(2, 47.1)])
+        third = bridge.poll_samples(0.5, sim_time_sec=2.0)
+        self.assertEqual([(sample.seq, sample.lat) for sample in third], [(3, 47.2)])
+        wrapped = bridge.poll_samples(0.5, sim_time_sec=2.5)
+        self.assertEqual([(sample.seq, sample.lat) for sample in wrapped], [(4, 47.0)])
+        self.assertEqual(bridge.current_index, 0)
+
+        non_looping = comm.GpxStreamBridge(points[:2], tick_seconds=0.5, loop=False)
+        non_looping.start(reset=True)
+        emitted = non_looping.poll_samples(0.1, sim_time_sec=0.1)
+        self.assertEqual([sample.seq for sample in emitted], [1])
+        emitted = non_looping.poll_samples(0.5, sim_time_sec=0.6)
+        self.assertEqual([sample.seq for sample in emitted], [2])
+        self.assertEqual(non_looping.current_index, 1)
+        self.assertEqual(non_looping.poll_samples(0.5, sim_time_sec=1.1), [])
+        self.assertFalse(non_looping.active)
+
+    def test_invalid_gpx_point_increments_its_rejection_counter(self):
+        bridge = comm.GpxStreamBridge(
+            [{"lat": math.nan, "lon": 8.0}],
+            tick_seconds=1.0,
+        )
+        bridge.start(reset=True)
+        self.assertEqual(bridge.poll_samples(0.25, sim_time_sec=0.25), [])
+        self.assertEqual(bridge.rejected_samples, 1)
+        self.assertEqual(bridge.current_index, 0)
+
+    def test_gps_stream_mux_places_normalized_monotonic_samples_in_ticks(self):
+        gpx = comm.GpxStreamBridge(
+            [
+                {"lat": 47.0, "lon": 8.0},
+                {"lat": 47.1, "lon": 8.1},
+            ],
+            tick_seconds=0.5,
+        )
+        gpx.start(reset=True)
+        mux = comm.GpsStreamMux(gpx_bridge=gpx)
+
+        gpx_ticks = [
+            mux.build_tick_input(dt_sec=0.25, sim_time_sec=1.0),
+            mux.build_tick_input(dt_sec=0.25, sim_time_sec=1.25),
+        ]
+        gpx_samples = [tick.gps_samples[0] for tick in gpx_ticks]
+        self.assertEqual([sample.source for sample in gpx_samples], ["GPX", "GPX"])
+        self.assertEqual([sample.seq for sample in gpx_samples], [1, 2])
+        self.assertTrue(all(isinstance(sample, comm.GpsSample) for sample in gpx_samples))
+
+        receiver = FakeGpsReceiver({
+            "point": {"lat": 47.0, "lon": 8.0},
+            "seq": 10,
+        })
+        udp = comm.UdpGpsBridge(receiver)
+        live_mux = comm.GpsStreamMux(udp_bridge=udp)
+        live_mux.set_live_gps(True)
+
+        first_tick = live_mux.build_tick_input(dt_sec=0.1, sim_time_sec=2.0)
+        receiver.snapshot = {
+            "point": {"lat": 47.1, "lon": 8.1},
+            "seq": 11,
+        }
+        second_tick = live_mux.build_tick_input(dt_sec=0.1, sim_time_sec=2.1)
+        udp_samples = [first_tick.gps_samples[0], second_tick.gps_samples[0]]
+        self.assertEqual([sample.source for sample in udp_samples], ["UDP", "UDP"])
+        self.assertEqual([sample.seq for sample in udp_samples], [10, 11])
+        self.assertTrue(all(isinstance(sample, comm.GpsSample) for sample in udp_samples))
+        self.assertEqual(
+            [sample.timestamp_sec for sample in udp_samples],
+            [2.0, 2.1],
+        )
+
+    def test_nav_tick_validation_rejects_bad_time_and_nonfinite_fields(self):
+        invalid_ticks = (
+            comm.NavTickInput(dt_sec=0.0, sim_time_sec=0.0),
+            comm.NavTickInput(dt_sec=-0.1, sim_time_sec=0.0),
+            comm.NavTickInput(dt_sec=math.nan, sim_time_sec=0.0),
+            comm.NavTickInput(dt_sec=math.inf, sim_time_sec=0.0),
+            comm.NavTickInput(dt_sec=1.0, sim_time_sec=math.nan),
+            comm.NavTickInput(dt_sec=1.0, sim_time_sec=math.inf),
+            comm.NavTickInput(dt_sec=1.0, sim_time_sec=0.0, pan_offset_px=(math.nan, 0.0)),
+            comm.NavTickInput(dt_sec=1.0, sim_time_sec=0.0, pan_offset_px=(0.0, -math.inf)),
+        )
+        for tick in invalid_ticks:
+            with self.subTest(tick=tick):
+                result = comm.validate_nav_tick_input(tick)
+                self.assertFalse(result.valid)
+                self.assertIsNone(result.tick_input)
+
+        filtered = comm.validate_nav_tick_input(
+            comm.NavTickInput(
+                dt_sec=0.5,
+                sim_time_sec=1.0,
+                gps_samples=(
+                    valid_gps_sample(seq=1),
+                    valid_gps_sample(seq=2, lon=math.inf),
+                ),
+            )
+        )
+        self.assertTrue(filtered.valid)
+        self.assertEqual(filtered.rejected_samples, 1)
+        self.assertEqual([sample.seq for sample in filtered.tick_input.gps_samples], [1])
+
+    def test_solution_guard_and_snapshot_builder_fall_back_on_invalid_outputs(self):
+        good_solution = comm.NavSolution(
+            lat=47.0,
+            lon=8.0,
+            speed_kmh=12.0,
+            heading_deg=361.0,
+            gps_status=comm.NavGpsStatus.GPS,
+            gps_lost_sec=0.0,
+        )
+        guard = comm.NavSolutionGuard(good_solution)
+        accepted = guard.last_valid
+        self.assertEqual(accepted.heading_deg, 1.0)
+
+        fallback_snapshot = comm.build_render_snapshot(
+            accepted,
+            state="NAV_RECORDING",
+            batt_pct=75,
+        )
+        invalid_solutions = (
+            comm.NavSolution(
+                lat=47.0,
+                lon=8.0,
+                speed_kmh=math.nan,
+                heading_deg=0.0,
+            ),
+            comm.NavSolution(
+                lat=math.inf,
+                lon=8.0,
+                speed_kmh=0.0,
+                heading_deg=0.0,
+            ),
+            comm.NavSolution(
+                lat=47.0,
+                lon=8.0,
+                speed_kmh=0.0,
+                heading_deg=0.0,
+                gps_status="INVALID",
+            ),
+        )
+        for invalid in invalid_solutions:
+            with self.subTest(invalid=invalid):
+                safe_solution = guard.accept_or_fallback(invalid)
+                self.assertEqual(safe_solution, accepted)
+                self.assertEqual(
+                    comm.build_render_snapshot(
+                        invalid,
+                        fallback_snapshot=fallback_snapshot,
+                    ),
+                    fallback_snapshot,
+                )
+        self.assertEqual(guard.fault_count, len(invalid_solutions))
+        self.assertEqual(guard.last_valid, accepted)
+
+        safe_snapshot = comm.build_render_snapshot(
+            guard.accept_or_fallback(invalid_solutions[0]),
+            batt_pct=math.nan,
+        )
+        self.assertTrue(math.isfinite(safe_snapshot.speed_kmh))
+        self.assertEqual(safe_snapshot.lat, accepted.lat)
+        self.assertEqual(safe_snapshot.batt_pct, 0)
 
 
 if __name__ == "__main__":

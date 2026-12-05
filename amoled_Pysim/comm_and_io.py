@@ -1,19 +1,19 @@
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
 import math
 import time
+from typing import Any, Literal
 import xml.sax.saxutils as saxutils
 
-import gpxpy
 from geopy.distance import geodesic
-
-from enum import Enum
-from typing import Any
+import gpxpy
 
 # --- UI -> Core Input Events & Payload Schemas (MSG-IN-01..14 / BL-06) ---
 # הגדרות אלו נוגעות להודעות קלט מהתצוגה אל הליבה (UI -> Core) בלבד (כולל TOGGLE_MAP_ORIENTATION / REQ-UI-18).
+
 
 class OverlayType(str, Enum):
     NONE = "NONE"
@@ -28,26 +28,28 @@ class CloseOverlayReason(str, Enum):
 
 
 class UiEventType(str, Enum):
-    BTN_TOP_SHORT = "BTN_TOP_SHORT"               # MSG-IN-01
-    BTN_TOP_LONG = "BTN_TOP_LONG"                 # MSG-IN-02
-    BTN_BOTTOM_SHORT = "BTN_BOTTOM_SHORT"         # MSG-IN-03 (Reserved in NORMAL)
-    BTN_BOTTOM_LONG = "BTN_BOTTOM_LONG"           # MSG-IN-04
-    OPEN_OVERLAY = "OPEN_OVERLAY"                 # MSG-IN-05
-    CLOSE_OVERLAY = "CLOSE_OVERLAY"               # MSG-IN-06
-    OVERLAY_STEP_UP = "OVERLAY_STEP_UP"           # MSG-IN-07
-    OVERLAY_STEP_DOWN = "OVERLAY_STEP_DOWN"       # MSG-IN-08
-    SET_BRIGHTNESS_PCT = "SET_BRIGHTNESS_PCT"     # MSG-IN-09
-    SET_ZOOM_LEVEL = "SET_ZOOM_LEVEL"             # MSG-IN-10
-    MAP_PAN_DELTA = "MAP_PAN_DELTA"               # MSG-IN-11
-    MAP_RECENTER = "MAP_RECENTER"                 # MSG-IN-12
-    OPEN_SETTINGS = "OPEN_SETTINGS"               # MSG-IN-13
+    BTN_TOP_SHORT = "BTN_TOP_SHORT"                     # MSG-IN-01
+    BTN_TOP_LONG = "BTN_TOP_LONG"                       # MSG-IN-02
+    BTN_BOTTOM_SHORT = "BTN_BOTTOM_SHORT"               # MSG-IN-03 (Reserved in NORMAL)
+    BTN_BOTTOM_LONG = "BTN_BOTTOM_LONG"                 # MSG-IN-04
+    OPEN_OVERLAY = "OPEN_OVERLAY"                       # MSG-IN-05
+    CLOSE_OVERLAY = "CLOSE_OVERLAY"                     # MSG-IN-06
+    OVERLAY_STEP_UP = "OVERLAY_STEP_UP"                 # MSG-IN-07
+    OVERLAY_STEP_DOWN = "OVERLAY_STEP_DOWN"             # MSG-IN-08
+    SET_BRIGHTNESS_PCT = "SET_BRIGHTNESS_PCT"           # MSG-IN-09
+    SET_ZOOM_LEVEL = "SET_ZOOM_LEVEL"                   # MSG-IN-10
+    MAP_PAN_DELTA = "MAP_PAN_DELTA"                     # MSG-IN-11
+    MAP_RECENTER = "MAP_RECENTER"                       # MSG-IN-12
+    OPEN_SETTINGS = "OPEN_SETTINGS"                     # MSG-IN-13
     TOGGLE_MAP_ORIENTATION = "TOGGLE_MAP_ORIENTATION"  # MSG-IN-14 (REQ-UI-18)
-    
+
+
 @dataclass
 class UiEvent:
     event_type: UiEventType
     timestamp_ms: int = 0
     payload: dict[str, Any] = field(default_factory=dict)
+
 
 UI_EVENT_PAYLOAD_SCHEMAS: dict[UiEventType, dict[str, type]] = {
     UiEventType.BTN_TOP_SHORT: {
@@ -103,34 +105,6 @@ UI_EVENT_PAYLOAD_SCHEMAS: dict[UiEventType, dict[str, type]] = {
 }
 
 # --- Input Guard, Routing & I/O Boundary (BL-08) ---
-# שכבת ולידציה (Guard), נירמול פרמטרים ודחיית קלט לא תקין/חסום-מצב ללא קריסה.
-
-BRIGHTNESS_MIN_PCT: int = 0
-BRIGHTNESS_MAX_PCT: int = 100
-ZOOM_MIN_LEVEL: int = 11
-ZOOM_MAX_LEVEL: int = 16
-LONG_PRESS_MIN_MS: int = 1000
-DEFAULT_OVERLAY_TIMEOUT_MS: int = 3000
-DEFAULT_OVERLAY_STEP: int = 1
-
-
-class GuardStatus(str, Enum):
-    OK = "OK"
-    IGNORED_IN_STATE = "IGNORED_IN_STATE"
-    INVALID_PAYLOAD = "INVALID_PAYLOAD"
-
-
-@dataclass(frozen=True)
-class GuardResult:
-    status: GuardStatus
-    event: UiEvent | None = None
-    reason: str = ""
-
-    @property
-    def accepted(self) -> bool:
-        return self.status == GuardStatus.OK and self.event is not None
-
-# --- Input Guard, Routing & I/O Boundary (BL-08) Start ---
 # שכבת ולידציה (Guard), קוואנטיזציה לבהירות/זום ודחיית קלט לא תקין/חסום-מצב ללא קריסה.
 
 BRIGHTNESS_MIN_PCT: int = 0
@@ -139,7 +113,6 @@ BRIGHTNESS_LEVELS_PCT: tuple[int, ...] = (5, 20, 40, 60, 80, 100)
 LOW_POWER_BRIGHTNESS_PCT: int = 20
 SAFE_MODE_BRIGHTNESS_PCT: int = 5
 
-# # TODO (BL-08 / ALIGN): לוודא מול zoom_idx / OSM z=11..16 ב-sim_modular ו-nav_core
 ZOOM_MIN_LEVEL: int = 11
 ZOOM_MAX_LEVEL: int = 16
 
@@ -169,13 +142,14 @@ LONG_PRESS_EVENT_TYPES: set[UiEventType] = {
     ev for ev in UiEventType if "LONG" in ev.name
 }
 
-# # TODO (BL-08 / ALIGN): לוודא שמות מצבי המפה/מסך מול SystemState / NavSubState ב-state_machine
 MAP_ACTIVE_STATES: set[str] = {"IDLE_NAV", "NAV_RECORDING", "NAV_PAUSED"}
 
 
 def quantize_brightness_pct(raw_val: object) -> tuple[bool, int]:
     """ממיר ערך רציף או דיסקרטי למדרגה הקרובה מתוך BRIGHTNESS_LEVELS_PCT (ללא לוגיקה)."""
     if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return False, BRIGHTNESS_LEVELS_PCT[0]
+    if not math.isfinite(float(raw_val)):
         return False, BRIGHTNESS_LEVELS_PCT[0]
     clamped = max(BRIGHTNESS_MIN_PCT, min(BRIGHTNESS_MAX_PCT, float(raw_val)))
     nearest = min(BRIGHTNESS_LEVELS_PCT, key=lambda lvl: (abs(lvl - clamped), lvl))
@@ -184,6 +158,8 @@ def quantize_brightness_pct(raw_val: object) -> tuple[bool, int]:
 
 def _clamp_int(val: object, low: int, high: int) -> tuple[bool, int]:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False, low
+    if not math.isfinite(float(val)):
         return False, low
     clamped = max(low, min(high, int(round(val))))
     return True, clamped
@@ -196,7 +172,6 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
 
     payload = dict(event.payload) if isinstance(event.payload, dict) else {}
 
-    # # TODO (BL-08 / ALIGN): לוודא תאימות שמות שדות ב-UI_EVENT_PAYLOAD_SCHEMAS מול MSG-IN-01..14
     required_keys = UI_EVENT_PAYLOAD_SCHEMAS.get(event.event_type, ())
     for key in required_keys:
         if key not in payload or payload[key] is None:
@@ -207,6 +182,7 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
             valid_type = (
                 not isinstance(value, bool)
                 and isinstance(value, (int, float))
+                and math.isfinite(float(value))
             )
         elif expected_type is int:
             valid_type = isinstance(value, int) and not isinstance(value, bool)
@@ -218,13 +194,11 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
                 reason=f"Invalid type for field: {key}",
             )
 
-    # ברירות מחדל מ-Message_Contracts
     if event.event_type == UiEventType.OPEN_OVERLAY and payload.get("timeout_ms") is None:
         payload["timeout_ms"] = DEFAULT_OVERLAY_TIMEOUT_MS
     if event.event_type in (UiEventType.OVERLAY_STEP_UP, UiEventType.OVERLAY_STEP_DOWN) and payload.get("step") is None:
         payload["step"] = DEFAULT_OVERLAY_STEP
 
-    # אכיפת סף לחיצה ארוכה (>= 1000ms)
     if event.event_type in LONG_PRESS_EVENT_TYPES:
         hold_ms = payload.get("hold_ms")
         if isinstance(hold_ms, bool) or not isinstance(hold_ms, (int, float)):
@@ -232,7 +206,6 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
         if hold_ms < LONG_PRESS_MIN_MS:
             return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Hold duration {hold_ms}ms < {LONG_PRESS_MIN_MS}ms")
 
-    # קוואנטיזציה של בהירות רציפה/דיסקרטית למדרגות [5, 20, 40, 60, 80, 100]
     for b_key in ("brightness_pct", "pct"):
         if b_key in payload:
             ok, b_level = quantize_brightness_pct(payload[b_key])
@@ -240,14 +213,12 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
                 return GuardResult(GuardStatus.INVALID_PAYLOAD, reason=f"Invalid {b_key}")
             payload[b_key] = b_level
 
-    # Clamp לזום לפי טווח היעד (11..16)
     if "zoom" in payload:
         ok, z = _clamp_int(payload["zoom"], ZOOM_MIN_LEVEL, ZOOM_MAX_LEVEL)
         if not ok:
             return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid zoom")
         payload["zoom"] = z
 
-    # סינון קלט שאינו רלוונטי/חסום במצב הנוכחי ללא קריסה
     if "PAN" in event.event_type.name and current_state not in MAP_ACTIVE_STATES:
         return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Map pan ignored in state {current_state}")
 
@@ -258,10 +229,10 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
     )
     return GuardResult(GuardStatus.OK, event=normalized_event)
 
-# --- Guard, Routing & I/O Boundary End ---
 
-#--- UI Event Router & Core Command Translation (BL-08 / TASK-11) Start---
+# --- UI Event Router & Core Command Translation (BL-08 / TASK-11) ---
 # ניתוב אירועי UI דרך ה-Guard ותרגומם לפקודות ליבה מוכנות לתור.
+
 
 class RouteStatus(str, Enum):
     ROUTED = "ROUTED"
@@ -281,7 +252,6 @@ class RouteResult:
         return self.status == RouteStatus.ROUTED and self.command_type is not None
 
 
-# # TODO (BL-08 / ALIGN): לוודא מיפוי שמות פקודות מול cmd_queue / fsm.handle_event ב-sim_modular ו-state_machine
 UI_TO_CORE_COMMAND_MAP: dict[str, str] = {
     "TOGGLE_MAP_ORIENTATION": "TOGGLE_MAP_ORIENTATION",
     "TOGGLE_RECORD": "TOGGLE_RECORD",
@@ -317,23 +287,286 @@ def route_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> RouteResu
     )
 
 
+# --- GPS / Navigation Contracts & Output Snapshot (MSG-GPS-01..02, MSG-NAV-01..02, MSG-OUT-01) ---
 
-# --- Core -> UI State Snapshot (MSG-OUT-01 / BL-07) ---
-#This message is sent from the core to the UI only
+
+class NavGpsStatus(str, Enum):
+    """MSG-NAV-01: מצב פתרון הניווט/GPS המוחלט (GPS / IMU <= 300s / NAV_FAIL > 300s)."""
+
+    GPS = "GPS"
+    IMU = "IMU"
+    NAV_FAIL = "NAV_FAIL"
+
+
 class MapOrientation(str, Enum):
     HEAD_UP = "HEAD_UP"
     NORTH_UP = "NORTH_UP"
 
 
+def validate_nav_gps_status(raw_status: object) -> tuple[bool, NavGpsStatus, str]:
+    """מאמת סטטוס ניווט/GPS בגבול ההודעות ודוחה ערכים לא חוקיים ללא קריסה."""
+    if isinstance(raw_status, NavGpsStatus):
+        return True, raw_status, ""
+    if isinstance(raw_status, str):
+        normalized = raw_status.strip().upper()
+        for member in NavGpsStatus:
+            if member.value == normalized:
+                return True, member, ""
+    return False, NavGpsStatus.NAV_FAIL, f"Invalid NavGpsStatus value: {raw_status!r}"
+
+
+@dataclass(frozen=True)
+class GpsSample:
+    """MSG-GPS-01: דגימת GPS מאוחדת (מקור UDP או קובץ GPX) המוזרמת דרך comm_and_io."""
+
+    source: Literal["UDP", "GPX"]
+    seq: int
+    timestamp_sec: float
+    lat: float
+    lon: float
+    alt_m: float = 0.0
+    speed_mps: float = 0.0
+    bearing_deg: float = 0.0
+    valid: bool = True
+
+
+@dataclass(frozen=True)
+class SampleValidationResult:
+    accepted: bool
+    sample: GpsSample | None = None
+    reason: str = ""
+
+
+def validate_gps_sample(sample: object) -> SampleValidationResult:
+    """מאמת דגימת GpsSample; דגימה פגומה נדחית מבלי לאפס את מונה אובדן ה-GPS."""
+    if not isinstance(sample, GpsSample):
+        return SampleValidationResult(False, reason="Expected GpsSample instance")
+    if sample.source not in ("UDP", "GPX"):
+        return SampleValidationResult(False, reason=f"Invalid GPS source: {sample.source!r}")
+    if not isinstance(sample.seq, int) or isinstance(sample.seq, bool) or sample.seq < 0:
+        return SampleValidationResult(False, reason=f"Invalid seq: {sample.seq!r}")
+    if not sample.valid:
+        return SampleValidationResult(False, reason="GPS sample marked valid=False")
+
+    nums = (
+        sample.timestamp_sec,
+        sample.lat,
+        sample.lon,
+        sample.alt_m,
+        sample.speed_mps,
+        sample.bearing_deg,
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in nums):
+        return SampleValidationResult(False, reason="Non-finite or invalid numeric field in GpsSample")
+
+    if float(sample.timestamp_sec) < 0.0:
+        return SampleValidationResult(False, reason=f"Negative timestamp_sec: {sample.timestamp_sec}")
+    if not (-90.0 <= float(sample.lat) <= 90.0):
+        return SampleValidationResult(False, reason=f"Latitude out of range: {sample.lat}")
+    if not (-180.0 <= float(sample.lon) <= 180.0):
+        return SampleValidationResult(False, reason=f"Longitude out of range: {sample.lon}")
+    if float(sample.speed_mps) < 0.0:
+        return SampleValidationResult(False, reason=f"Negative speed_mps: {sample.speed_mps}")
+
+    normalized = GpsSample(
+        source=sample.source,
+        seq=int(sample.seq),
+        timestamp_sec=float(sample.timestamp_sec),
+        lat=float(sample.lat),
+        lon=float(sample.lon),
+        alt_m=float(sample.alt_m),
+        speed_mps=float(sample.speed_mps),
+        bearing_deg=float(sample.bearing_deg) % 360.0,
+        valid=True,
+    )
+    return SampleValidationResult(True, sample=normalized)
+
+
+@dataclass(frozen=True)
+class NavTickInput:
+    """MSG-GPS-02: קלט תזמון ודגימות לטיק בודד המועבר מהמתזמן אל nav_core.step()."""
+
+    dt_sec: float
+    sim_time_sec: float
+    gps_samples: tuple[GpsSample, ...] = ()
+    map_orientation: MapOrientation = MapOrientation.HEAD_UP
+    zoom_level: int = 14
+    pan_offset_px: tuple[float, float] = (0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class TickInputValidationResult:
+    valid: bool
+    tick_input: NavTickInput | None = None
+    rejected_samples: int = 0
+    reason: str = ""
+
+
+def validate_nav_tick_input(tick_input: object) -> TickInputValidationResult:
+    """מאמת NavTickInput; דוחה dt_sec <= 0 או ערכים לא סופיים ומסנן דגימות GPS לא תקינות."""
+    if not isinstance(tick_input, NavTickInput):
+        return TickInputValidationResult(False, reason="Expected NavTickInput instance")
+
+    dt_val = tick_input.dt_sec
+    sim_t = tick_input.sim_time_sec
+    if isinstance(dt_val, bool) or not isinstance(dt_val, (int, float)) or not math.isfinite(float(dt_val)):
+        return TickInputValidationResult(False, reason="Invalid dt_sec type or non-finite")
+    if float(dt_val) <= 0.0:
+        return TickInputValidationResult(False, reason=f"Non-positive dt_sec ({dt_val}); hold last solution")
+
+    if isinstance(sim_t, bool) or not isinstance(sim_t, (int, float)) or not math.isfinite(float(sim_t)) or float(sim_t) < 0.0:
+        return TickInputValidationResult(False, reason=f"Invalid sim_time_sec: {sim_t!r}")
+
+    orient = tick_input.map_orientation
+    if isinstance(orient, str) and not isinstance(orient, MapOrientation):
+        try:
+            orient = MapOrientation(orient)
+        except ValueError:
+            return TickInputValidationResult(False, reason=f"Invalid map_orientation: {orient!r}")
+    if not isinstance(orient, MapOrientation):
+        return TickInputValidationResult(False, reason=f"Invalid map_orientation type: {orient!r}")
+
+    zoom_ok, zoom_clamped = _clamp_int(tick_input.zoom_level, ZOOM_MIN_LEVEL, ZOOM_MAX_LEVEL)
+    if not zoom_ok:
+        return TickInputValidationResult(False, reason=f"Invalid zoom_level: {tick_input.zoom_level!r}")
+
+    pan = tick_input.pan_offset_px
+    if (
+        not isinstance(pan, (tuple, list))
+        or len(pan) != 2
+        or any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)) for c in pan)
+    ):
+        return TickInputValidationResult(False, reason=f"Invalid pan_offset_px: {pan!r}")
+
+    accepted_samples: list[GpsSample] = []
+    rejected = 0
+    for raw_sample in (tick_input.gps_samples or ()):
+        chk = validate_gps_sample(raw_sample)
+        if chk.accepted and chk.sample is not None:
+            accepted_samples.append(chk.sample)
+        else:
+            rejected += 1
+
+    normalized = NavTickInput(
+        dt_sec=float(dt_val),
+        sim_time_sec=float(sim_t),
+        gps_samples=tuple(accepted_samples),
+        map_orientation=orient,
+        zoom_level=zoom_clamped,
+        pan_offset_px=(float(pan[0]), float(pan[1])),
+    )
+    return TickInputValidationResult(True, tick_input=normalized, rejected_samples=rejected)
+
+
+@dataclass(frozen=True)
+class NavSolution:
+    """MSG-NAV-02: פתרון ניווט ומצב GPS קשיח המוחזר מ-nav_core אל comm_and_io."""
+
+    lat: float
+    lon: float
+    speed_kmh: float
+    heading_deg: float
+    distance_km: float = 0.0
+    elev_gain_m: float = 0.0
+    gps_status: NavGpsStatus = NavGpsStatus.GPS
+    gps_lost_sec: float = 0.0
+    pos_uncertainty_m: float = 0.0
+    active_tiles: tuple[tuple[int, int, int], ...] = ()
+
+
+def validate_nav_solution(solution: object) -> tuple[bool, NavSolution | None, str]:
+    """מאמת ש-NavSolution אינו מכיל NaN/Inf ובעל ערכים פיזיקליים וסטטוס תקינים."""
+    if not isinstance(solution, NavSolution):
+        return False, None, "Expected NavSolution instance"
+
+    status_ok, status_enum, status_err = validate_nav_gps_status(solution.gps_status)
+    if not status_ok:
+        return False, None, status_err
+
+    floats = (
+        solution.lat,
+        solution.lon,
+        solution.speed_kmh,
+        solution.heading_deg,
+        solution.distance_km,
+        solution.elev_gain_m,
+        solution.gps_lost_sec,
+        solution.pos_uncertainty_m,
+    )
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in floats):
+        return False, None, "Non-finite value detected in NavSolution"
+
+    if not (-90.0 <= float(solution.lat) <= 90.0) or not (-180.0 <= float(solution.lon) <= 180.0):
+        return False, None, "Coordinates out of bounds in NavSolution"
+    if float(solution.gps_lost_sec) < 0.0 or float(solution.pos_uncertainty_m) < 0.0:
+        return False, None, "Negative duration or uncertainty in NavSolution"
+
+    tiles_list: list[tuple[int, int, int]] = []
+    for item in (solution.active_tiles or ()):
+        if (
+            isinstance(item, (tuple, list))
+            and len(item) == 3
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in item)
+        ):
+            tiles_list.append((int(item[0]), int(item[1]), int(item[2])))
+
+    sanitized = NavSolution(
+        lat=float(solution.lat),
+        lon=float(solution.lon),
+        speed_kmh=float(solution.speed_kmh),
+        heading_deg=float(solution.heading_deg) % 360.0,
+        distance_km=float(solution.distance_km),
+        elev_gain_m=float(solution.elev_gain_m),
+        gps_status=status_enum,
+        gps_lost_sec=float(solution.gps_lost_sec),
+        pos_uncertainty_m=float(solution.pos_uncertainty_m),
+        active_tiles=tuple(tiles_list),
+    )
+    return True, sanitized, ""
+
+
+class NavSolutionGuard:
+    """שומר פתרון ניווט תקף אחרון למניעת השחתת תצוגה/GPX במקרה של פלט פגום מ-nav_core."""
+
+    def __init__(self, initial_solution: NavSolution | None = None):
+        self._last_valid: NavSolution | None = None
+        self.fault_count: int = 0
+        self.last_error: str = ""
+        if initial_solution is not None:
+            ok, clean, _ = validate_nav_solution(initial_solution)
+            if ok and clean is not None:
+                self._last_valid = clean
+
+    @property
+    def last_valid(self) -> NavSolution | None:
+        return self._last_valid
+
+    def accept_or_fallback(self, candidate: object) -> NavSolution | None:
+        ok, clean, reason = validate_nav_solution(candidate)
+        if ok and clean is not None:
+            self._last_valid = clean
+            self.last_error = ""
+            return clean
+        self.fault_count += 1
+        self.last_error = reason
+        return self._last_valid
+
+
 @dataclass(frozen=True)
 class RenderSnapshot:
+    """MSG-OUT-01: תמונת מצב קשיחה מ-Core ל-UI (מורכבת ב-comm_and_io)."""
+
     state: str = "IDLE_NAV"
     batt_pct: int = 100
     charger_connected: bool = False
-    gps_status: str = "GREEN_FIX"          # "GREEN_FIX" | "YELLOW_IMU" | "RED_NO_FIX"
+    gps_status: NavGpsStatus = NavGpsStatus.GPS
     gps_lost_sec: float = 0.0
+    pos_uncertainty_m: float = 0.0
+    lat: float = 0.0
+    lon: float = 0.0
+    heading_deg: float = 0.0
     map_orientation: str = MapOrientation.HEAD_UP.value  # "HEAD_UP" | "NORTH_UP"
-    rec_state: str = "IDLE"                # "IDLE" | "REC" | "PAUSE"
+    rec_state: str = "IDLE"                                # "IDLE" | "REC" | "PAUSE"
     distance_km: float = 0.0
     speed_kmh: float = 0.0
     elev_gain_m: float = 0.0
@@ -341,6 +574,72 @@ class RenderSnapshot:
     zoom: int = 14
     active_overlay: OverlayType = OverlayType.NONE
     pan_active: bool = False
+
+
+def build_render_snapshot(
+    solution: NavSolution | None,
+    *,
+    state: str = "IDLE_NAV",
+    batt_pct: int | float = 100,
+    charger_connected: bool = False,
+    map_orientation: MapOrientation | str = MapOrientation.HEAD_UP,
+    rec_state: str = "IDLE",
+    brightness_pct: int = 80,
+    zoom: int = 14,
+    active_overlay: OverlayType = OverlayType.NONE,
+    pan_active: bool = False,
+    fallback_snapshot: RenderSnapshot | None = None,
+) -> RenderSnapshot:
+    """מרכיב RenderSnapshot קשיח מ-NavSolution ומצב המערכת, עם fallback בטוח בעת שגיאת פלט."""
+    if solution is None:
+        if fallback_snapshot is not None:
+            return fallback_snapshot
+        return RenderSnapshot(
+            state=str(state),
+            batt_pct=max(0, min(100, int(round(float(batt_pct))))),
+            charger_connected=bool(charger_connected),
+            gps_status=NavGpsStatus.NAV_FAIL,
+            map_orientation=map_orientation.value if isinstance(map_orientation, MapOrientation) else str(map_orientation),
+            rec_state=str(rec_state),
+            brightness_pct=max(0, min(100, int(brightness_pct))),
+            zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
+            active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
+            pan_active=bool(pan_active),
+        )
+
+    ok, clean, _ = validate_nav_solution(solution)
+    if not ok or clean is None:
+        if fallback_snapshot is not None:
+            return fallback_snapshot
+        raise ValueError("Invalid NavSolution passed to build_render_snapshot with no fallback_snapshot")
+
+    orient_str = (
+        map_orientation.value
+        if isinstance(map_orientation, MapOrientation)
+        else str(map_orientation)
+    )
+    batt_int = max(0, min(100, int(round(float(batt_pct))))) if math.isfinite(float(batt_pct)) else 0
+
+    return RenderSnapshot(
+        state=str(state),
+        batt_pct=batt_int,
+        charger_connected=bool(charger_connected),
+        gps_status=clean.gps_status,
+        gps_lost_sec=clean.gps_lost_sec,
+        pos_uncertainty_m=clean.pos_uncertainty_m,
+        lat=clean.lat,
+        lon=clean.lon,
+        heading_deg=clean.heading_deg,
+        map_orientation=orient_str,
+        rec_state=str(rec_state),
+        distance_km=clean.distance_km,
+        speed_kmh=clean.speed_kmh,
+        elev_gain_m=clean.elev_gain_m,
+        brightness_pct=max(0, min(100, int(brightness_pct))),
+        zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
+        active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
+        pan_active=bool(pan_active),
+    )
 
 
 @dataclass
@@ -386,14 +685,42 @@ class DeterministicCommandQueue:
         return len(self._queue)
 
 
+def point_dict_to_gps_sample(
+    pt: dict[str, Any],
+    *,
+    source: Literal["UDP", "GPX"],
+    seq: int,
+    timestamp_sec: float,
+    valid: bool = True,
+) -> GpsSample:
+    """ממיר מילון נקודת GPS (מ-UDP או GPX) ל-GpsSample (MSG-GPS-01)."""
+    alt_raw = pt.get("ele", pt.get("alt_m", 0.0))
+    speed_raw = pt.get("speed_mps", 0.0)
+    bearing_raw = pt.get("bearing_deg", pt.get("heading_deg", 0.0))
+
+    return GpsSample(
+        source=source,
+        seq=int(seq),
+        timestamp_sec=float(timestamp_sec),
+        lat=float(pt.get("lat", math.nan)),
+        lon=float(pt.get("lon", math.nan)),
+        alt_m=float(alt_raw) if alt_raw is not None else 0.0,
+        speed_mps=float(speed_raw) if speed_raw is not None else 0.0,
+        bearing_deg=float(bearing_raw) if bearing_raw is not None else 0.0,
+        valid=bool(valid),
+    )
+
+
 class UdpGpsBridge:
-    """גשר קליטת GPS מ-LiveGpsUdpReceiver אל תור הפקודות הדטרמיניסטי."""
+    """גשר קליטת GPS מ-LiveGpsUdpReceiver אל תור הפקודות הדטרמיניסטי (שומר תאימות לאחור)."""
 
     def __init__(self, udp_receiver, command_queue: DeterministicCommandQueue | None = None):
         self.udp_receiver = udp_receiver
         self.command_queue = command_queue
         self._last_seq = 0
         self.packets_forwarded = 0
+        self.rejected_samples = 0
+        self.last_sample: GpsSample | None = None
 
     def start(self):
         if self.udp_receiver is not None and hasattr(self.udp_receiver, "start"):
@@ -403,6 +730,33 @@ class UdpGpsBridge:
         if self.udp_receiver is not None and hasattr(self.udp_receiver, "stop"):
             self.udp_receiver.stop()
 
+    def poll_samples(self, sim_time_s: float = 0.0) -> list[GpsSample]:
+        """מחזיר רשימת דגימות GpsSample חדשות ותקינות שהתקבלו בטיק הנוכחי."""
+        if self.udp_receiver is None:
+            return []
+        snap = self.udp_receiver.get_snapshot() or {}
+        pt = snap.get("point")
+        seq = snap.get("seq", 0)
+        if pt is None or seq == self._last_seq:
+            return []
+
+        self._last_seq = seq
+        candidate = point_dict_to_gps_sample(
+            pt,
+            source="UDP",
+            seq=int(seq) if isinstance(seq, int) and not isinstance(seq, bool) else self.packets_forwarded + 1,
+            timestamp_sec=float(sim_time_s),
+            valid=bool(snap.get("valid", True)),
+        )
+        chk = validate_gps_sample(candidate)
+        if not chk.accepted or chk.sample is None:
+            self.rejected_samples += 1
+            return []
+
+        self.packets_forwarded += 1
+        self.last_sample = chk.sample
+        return [chk.sample]
+
     def poll(self, sim_time_s: float = 0.0) -> dict | None:
         if self.udp_receiver is None:
             return None
@@ -410,17 +764,153 @@ class UdpGpsBridge:
         pt = snap.get("point")
         seq = snap.get("seq", 0)
         if pt is not None and seq != self._last_seq:
-            self._last_seq = seq
-            self.packets_forwarded += 1
-            if self.command_queue is not None:
+            samples = self.poll_samples(sim_time_s=sim_time_s)
+            if samples and self.command_queue is not None:
+                sample = samples[0]
                 self.command_queue.push(
                     SimMessage(
                         msg_type="GPS_FIX",
-                        payload={"point": pt, "seq": seq, "age_sec": snap.get("age_sec", 0.0)},
+                        payload={
+                            "point": pt,
+                            "seq": seq,
+                            "age_sec": snap.get("age_sec", 0.0),
+                            "gps_sample": sample,
+                        },
                         sim_time_s=sim_time_s,
                     )
                 )
         return snap
+
+
+class GpxStreamBridge:
+    """מזרים נקודות מקובץ GPX דרך comm_and_io לפי קידום הזמן (sim_time_sec) של המתזמן."""
+
+    def __init__(self, points: list[dict[str, Any]], tick_seconds: float = 1.0, loop: bool = True):
+        self.points = list(points)
+        self.tick_seconds = max(1e-3, float(tick_seconds))
+        self.loop = bool(loop)
+        self.active = False
+        self._accum_sec = 0.0
+        self._index = 0
+        self._seq = 0
+        self._started = False
+        self.rejected_samples = 0
+
+    def start(self, reset: bool = False):
+        self.active = True
+        if reset:
+            self.reset()
+
+    def stop(self):
+        self.active = False
+
+    def reset(self):
+        self._accum_sec = 0.0
+        self._index = 0
+        self._seq = 0
+        self._started = False
+
+    @property
+    def current_index(self) -> int:
+        return self._index
+
+    def _emit_current(self, sim_time_sec: float) -> GpsSample | None:
+        if not self.points:
+            return None
+        pt = self.points[self._index]
+        self._seq += 1
+        candidate = point_dict_to_gps_sample(
+            pt,
+            source="GPX",
+            seq=self._seq,
+            timestamp_sec=float(sim_time_sec),
+            valid=True,
+        )
+        chk = validate_gps_sample(candidate)
+        if not chk.accepted or chk.sample is None:
+            self.rejected_samples += 1
+            return None
+        return chk.sample
+
+    def poll_samples(self, dt_sec: float, sim_time_sec: float = 0.0) -> list[GpsSample]:
+        """מקדם זרם GPX לפי dt_sec המוזרם מהמתזמן; לא מקדם כלל אם dt_sec <= 0."""
+        if not self.active or not self.points:
+            return []
+        if isinstance(dt_sec, bool) or not isinstance(dt_sec, (int, float)) or not math.isfinite(float(dt_sec)) or float(dt_sec) <= 0.0:
+            return []
+
+        emitted: list[GpsSample] = []
+        if not self._started:
+            self._started = True
+            first_sample = self._emit_current(sim_time_sec)
+            if first_sample is not None:
+                emitted.append(first_sample)
+
+        self._accum_sec += float(dt_sec)
+        while self._accum_sec >= self.tick_seconds:
+            self._accum_sec -= self.tick_seconds
+            if self._index < len(self.points) - 1:
+                self._index += 1
+            elif self.loop:
+                self._index = 0
+            else:
+                self.active = False
+                break
+
+            nxt = self._emit_current(sim_time_sec)
+            if nxt is not None:
+                emitted.append(nxt)
+
+        return emitted
+
+
+class GpsStreamMux:
+    """מאחד הזרמת GPS מ-UDP ו/או מ-GPX אל NavTickInput עבור nav_core.step()."""
+
+    def __init__(
+        self,
+        udp_bridge: UdpGpsBridge | None = None,
+        gpx_bridge: GpxStreamBridge | None = None,
+    ):
+        self.udp_bridge = udp_bridge
+        self.gpx_bridge = gpx_bridge
+        self.use_live_gps: bool = False
+
+    def set_live_gps(self, enabled: bool):
+        self.use_live_gps = bool(enabled)
+
+    def collect_samples(self, dt_sec: float, sim_time_sec: float = 0.0) -> tuple[GpsSample, ...]:
+        samples: list[GpsSample] = []
+        if self.use_live_gps:
+            if self.udp_bridge is not None:
+                samples.extend(self.udp_bridge.poll_samples(sim_time_s=sim_time_sec))
+        else:
+            if self.gpx_bridge is not None:
+                samples.extend(self.gpx_bridge.poll_samples(dt_sec=dt_sec, sim_time_sec=sim_time_sec))
+        return tuple(samples)
+
+    def build_tick_input(
+        self,
+        *,
+        dt_sec: float,
+        sim_time_sec: float,
+        map_orientation: MapOrientation | str = MapOrientation.HEAD_UP,
+        zoom_level: int = 14,
+        pan_offset_px: tuple[float, float] = (0.0, 0.0),
+    ) -> NavTickInput:
+        orient = (
+            map_orientation
+            if isinstance(map_orientation, MapOrientation)
+            else MapOrientation(str(map_orientation))
+        )
+        return NavTickInput(
+            dt_sec=float(dt_sec),
+            sim_time_sec=float(sim_time_sec),
+            gps_samples=self.collect_samples(dt_sec=dt_sec, sim_time_sec=sim_time_sec),
+            map_orientation=orient,
+            zoom_level=int(zoom_level),
+            pan_offset_px=(float(pan_offset_px[0]), float(pan_offset_px[1])),
+        )
 
 
 class GpxRecorder:
@@ -601,7 +1091,6 @@ def load_track_points(gpx_path: Path | str) -> list[dict]:
     return GpxTrackLoader(gpx_path).load()
 
 
-#adding the voltage "reading"and conversion to battery percentage without any state logic or battery model.
 def voltage_to_battery_pct(
     voltage_v: float,
     v_min: float = 2.0,
@@ -625,7 +1114,7 @@ def voltage_to_battery_pct(
         pct = 20.0 + ((v - v_twenty_pct) / span) * 80.0
     return max(0.0, min(100.0, pct))
 
-#adding the charger state reading function without any state logic or battery model.
+
 def read_charger_connected(charger_state: bool | None = None, source_fn=None) -> bool:
     """
     קריאת מצב מטען חיצוני (bool) ללא לוגיקת מצבים או מודל סוללה.
@@ -633,6 +1122,7 @@ def read_charger_connected(charger_state: bool | None = None, source_fn=None) ->
     if callable(source_fn):
         return bool(source_fn())
     return bool(charger_state)
+
 
 class TileStoreAdapter:
     """מתאם טעינת אריחים עם תמיכה בהזרקת תקלות/עיכובי SD ללא תלות ב-pygame."""
@@ -655,6 +1145,7 @@ class TileStoreAdapter:
         if self._tile_loader_fn is not None:
             return self._tile_loader_fn(key)
         return {"tile_key": key, "status": "placeholder"}
+
 
 # --- I/O Sampling & Boundary Adapter (BL-08 / TASK-11) ---
 # הפרדת דגימות קלט/חיישנים והזרקה לתור הפקודות מחוץ ללולאת התצוגה.
@@ -702,7 +1193,6 @@ class IoBoundaryAdapter:
         ignored = 0
         rejected = 0
 
-        # # TODO (BL-08 / ALIGN): לוודא שמות מפתחות payload ב-raw_events מול UI_EVENT_PAYLOAD_SCHEMAS
         for ev_type, payload, ts_ms in sample.raw_events:
             ui_ev = UiEvent(
                 event_type=ev_type,

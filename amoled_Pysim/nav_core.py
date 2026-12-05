@@ -1,6 +1,32 @@
 from collections import OrderedDict
+from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
+from typing import Any
 
+try:
+    from amoled_Pysim.comm_and_io import (
+        GpsSample,
+        NavGpsStatus,
+        NavSolution,
+        NavSolutionGuard,
+        NavTickInput,
+        ZOOM_MAX_LEVEL,
+        ZOOM_MIN_LEVEL,
+        validate_nav_tick_input,
+    )
+except ModuleNotFoundError:
+    from comm_and_io import (
+        GpsSample,
+        NavGpsStatus,
+        NavSolution,
+        NavSolutionGuard,
+        NavTickInput,
+        ZOOM_MAX_LEVEL,
+        ZOOM_MIN_LEVEL,
+        validate_nav_tick_input,
+    )
 # --- 6 רמות זום (OSM z=11..16): רוחב תצוגה במטרים וגודל צד של אריח תא שטח במטרים ---
 ZOOM_LEVELS_M = [24000.0, 12000.0, 5000.0, 2500.0, 600.0, 150.0]
 ZOOM_NAMES = ["Z11: 24km", "Z12: 12km", "Z13: 5km", "Z14: 2.5km", "Z15: 600m", "Z16: 150m"]
@@ -11,6 +37,13 @@ MAX_RAM_TILES = 5
 TICK_SECONDS = 1.0
 HEADING_SMOOTH_FACTOR = 0.18
 BOUNDARY_EPS = 1e-9
+
+# --- סף מכונת מצבי GPS תלת-מצבית וערכי ברירת מחדל ללא אות (BL-10 / BL-13) ---
+GPS_LOST_IMU_MAX_SEC: float = 300.0
+DEFAULT_FALLBACK_LAT: float = 32.7940
+DEFAULT_FALLBACK_LON: float = 34.9896
+DEFAULT_WIDE_ZOOM_IDX: int = 0
+DEFAULT_WIDE_ZOOM_LEVEL: int = 11
 
 
 def calc_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -27,6 +60,21 @@ def calc_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
 def smooth_angle_deg(current_deg: float, target_deg: float, alpha: float = HEADING_SMOOTH_FACTOR) -> float:
     diff = ((target_deg - current_deg + 180.0) % 360.0) - 180.0
     return (current_deg + diff * alpha) % 360.0
+
+
+def haversine_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    earth_radius_m = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lambda = math.radians(lon2 - lon1)
+
+    a = (
+        math.sin(d_phi * 0.5) ** 2
+        + math.cos(phi1) * math.cos(phi2) * (math.sin(d_lambda * 0.5) ** 2)
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return earth_radius_m * c
 
 
 def offset_meters(lat_ref: float, lon_ref: float, lat_pt: float, lon_pt: float) -> tuple[float, float]:
@@ -205,16 +253,33 @@ def compute_look_point_from_pan(
     return look_lat, look_lon, px_per_m
 
 
+def zoom_level_to_idx(zoom_level: int) -> int:
+    """ממיר רמת זום (11..16) לאינדקס (0..5) ברשימות ZOOM_LEVELS_M / TILE_SIZE_M."""
+    clamped = max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom_level)))
+    if clamped in SIM_TO_OSM_ZOOM:
+        return SIM_TO_OSM_ZOOM.index(clamped)
+    return max(0, min(len(ZOOM_LEVELS_M) - 1, clamped - ZOOM_MIN_LEVEL))
+
+def classify_gps_loss_status(gps_lost_sec: float, has_valid_fix_in_tick: bool) -> NavGpsStatus:
+    """מחשב מצב GPS תלת-מצבי דטרמיניסטי (BL-10): GPS / IMU (<=300s) / NAV_FAIL (>300s)."""
+    if has_valid_fix_in_tick:
+        return NavGpsStatus.GPS
+    if float(gps_lost_sec) <= GPS_LOST_IMU_MAX_SEC:
+        return NavGpsStatus.IMU
+    return NavGpsStatus.NAV_FAIL
+
+
 class RAMTileCache:
     """מטמון RAM מוגבל ל-5 אריחים (FIFO/LRU מבוקר) ללא תלות ב-pygame."""
 
-    def __init__(self, tile_loader_fn, max_tiles: int = MAX_RAM_TILES):
-        self.tile_loader_fn = tile_loader_fn
+    def __init__(self, tile_loader_fn=None, max_tiles: int = MAX_RAM_TILES):
+        self.tile_loader_fn = tile_loader_fn or (lambda z, tx, ty: {"z": z, "tx": tx, "ty": ty})
         self.max_tiles = max_tiles
         self.tiles = OrderedDict()
         self.total_loads = 0
         self.total_evicts = 0
         self._last_signature = None
+        self.last_events: list[str] = []
 
     def invalidate(self):
         self._last_signature = None
@@ -222,6 +287,7 @@ class RAMTileCache:
     def update_tiles(self, wanted_keys: list[tuple[int, int, int]]) -> list[str]:
         signature = tuple(wanted_keys)
         if signature == self._last_signature:
+            self.last_events = []
             return []
 
         wanted_set = set(wanted_keys)
@@ -245,8 +311,234 @@ class RAMTileCache:
         while len(new_ordered) > self.max_tiles:
             ev_k, _ = new_ordered.popitem(last=False)
             self.total_evicts += 1
-            events.append(f"EVICT Z{ev_k[0]}[{ev_k[1]},{ev_k[2]}]")
+            events.append(f"EVICT Z{ev_k[0]}[{ev_k[1]},{k[2]}]")
 
         self.tiles = new_ordered
         self._last_signature = tuple(self.tiles.keys())
+        self.last_events = events
         return events
+
+
+@dataclass(frozen=True)
+class ImuSample:
+    """ממשק הכנה עתידי לדגימות IMU (QMI8658) ללא תלות במתזמן."""
+
+    timestamp_sec: float
+    accel_mps2: tuple[float, float, float] = (0.0, 0.0, 9.81)
+    gyro_radps: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+
+class NavigationEngine:
+    """
+    מנוע ניווט פסיבי ודטרמיניסטי ב-nav_core (BL-10 / BL-13 / BL-26).
+    אינו מחזיק שעון עצמי או sleep; מופעל רק דרך step(tick_input).
+    """
+
+    def __init__(
+        self,
+        *,
+        last_known_pos: tuple[float, float] | None = None,
+        tile_loader_fn=None,
+        max_ram_tiles: int = MAX_RAM_TILES,
+        heading_alpha: float = HEADING_SMOOTH_FACTOR,
+        gps_loss_limit_sec: float = GPS_LOST_IMU_MAX_SEC,
+        default_zoom_level: int = DEFAULT_WIDE_ZOOM_LEVEL,
+    ):
+        self.gps_loss_limit_sec = float(gps_loss_limit_sec)
+        self.heading_alpha = float(heading_alpha)
+        self.default_zoom_level = int(default_zoom_level)
+
+        init_lat, init_lon = (
+            (float(last_known_pos[0]), float(last_known_pos[1]))
+            if last_known_pos is not None
+            else (DEFAULT_FALLBACK_LAT, DEFAULT_FALLBACK_LON)
+        )
+        self._origin_lat: float = init_lat
+        self._origin_lon: float = init_lon
+        self._lat: float = init_lat
+        self._lon: float = init_lon
+        self._has_fix_ever: bool = last_known_pos is not None
+        self._last_alt_m: float | None = None
+
+        self._speed_kmh: float = 0.0
+        self._heading_deg: float = 0.0
+        self._distance_km: float = 0.0
+        self._elev_gain_m: float = 0.0
+        self._gps_lost_sec: float = 0.0
+        self._pos_uncertainty_m: float = 0.0 if last_known_pos is not None else 25.0
+        self._gps_status: NavGpsStatus = (
+            NavGpsStatus.IMU if last_known_pos is not None else NavGpsStatus.NAV_FAIL
+        )
+
+        self.tile_cache = RAMTileCache(tile_loader_fn=tile_loader_fn, max_tiles=max_ram_tiles)
+        self._active_tiles: tuple[tuple[int, int, int], ...] = ()
+
+        initial_sol = NavSolution(
+            lat=self._lat,
+            lon=self._lon,
+            speed_kmh=self._speed_kmh,
+            heading_deg=self._heading_deg,
+            distance_km=self._distance_km,
+            elev_gain_m=self._elev_gain_m,
+            gps_status=self._gps_status,
+            gps_lost_sec=self._gps_lost_sec,
+            pos_uncertainty_m=self._pos_uncertainty_m,
+            active_tiles=self._active_tiles,
+        )
+        self._guard = NavSolutionGuard(initial_solution=initial_sol)
+        self.rejected_samples_total: int = 0
+        self.last_error: str = ""
+
+    @property
+    def gps_lost_sec(self) -> float:
+        return self._gps_lost_sec
+
+    @property
+    def gps_status(self) -> NavGpsStatus:
+        return self._gps_status
+
+    @property
+    def last_solution(self) -> NavSolution:
+        assert self._guard.last_valid is not None
+        return self._guard.last_valid
+
+    def set_last_known_pos(self, lat: float, lon: float, alt_m: float | None = None) -> NavSolution:
+        """מגדיר מיקום אחרון שמור (last_known_pos) עבור אתחול ברירת מחדל ללא אות GPS."""
+        self._origin_lat = float(lat)
+        self._origin_lon = float(lon)
+        self._lat = float(lat)
+        self._lon = float(lon)
+        self._has_fix_ever = True
+        if alt_m is not None and math.isfinite(float(alt_m)):
+            self._last_alt_m = float(alt_m)
+        self._gps_lost_sec = 0.0
+        self._pos_uncertainty_m = 5.0
+        self._gps_status = NavGpsStatus.IMU
+        sol = self._compose_and_guard_solution(zoom_level=self.default_zoom_level)
+        return sol
+
+    def load_last_known_pos(self, path: Path | str) -> bool:
+        """טוען last_known_pos מקובץ JSON אם קיים ומכיל lat ו-lon תקינים."""
+        p = Path(path)
+        if not p.exists():
+            return False
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            lat = float(data["lat"])
+            lon = float(data["lon"])
+            if math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                self.set_last_known_pos(lat, lon, data.get("alt_m"))
+                return True
+        except Exception:
+            return False
+        return False
+
+    def push_imu_sample(self, sample: ImuSample) -> None:
+        """נקודת כניסה עתידית להזנת IMU (Strapdown + KF) ללא שינוי חוזי comm_and_io."""
+        _ = sample
+
+    def _update_tiles_for_solution(self, zoom_level: int) -> tuple[tuple[int, int, int], ...]:
+        z_idx = zoom_level_to_idx(zoom_level)
+        tile_size = TILE_SIZE_M[z_idx]
+        _, _, selected = select_top5_tiles(
+            lat=self._lat,
+            lon=self._lon,
+            bearing_deg=self._heading_deg,
+            zoom_idx=z_idx,
+            lat0=self._origin_lat,
+            lon0=self._origin_lon,
+            tile_size_m=tile_size,
+            max_tiles=self.tile_cache.max_tiles,
+        )
+        self.tile_cache.update_tiles(selected)
+        return tuple(selected)
+
+    def _compose_and_guard_solution(self, zoom_level: int) -> NavSolution:
+        self._active_tiles = self._update_tiles_for_solution(zoom_level)
+        candidate = NavSolution(
+            lat=self._lat,
+            lon=self._lon,
+            speed_kmh=self._speed_kmh,
+            heading_deg=self._heading_deg,
+            distance_km=self._distance_km,
+            elev_gain_m=self._elev_gain_m,
+            gps_status=self._gps_status,
+            gps_lost_sec=self._gps_lost_sec,
+            pos_uncertainty_m=self._pos_uncertainty_m,
+            active_tiles=self._active_tiles,
+        )
+        accepted = self._guard.accept_or_fallback(candidate)
+        if accepted is None:
+            return self.last_solution
+        return accepted
+
+    def step(self, tick_input: NavTickInput) -> NavSolution:
+        """
+        מבצע צעד ניווט דטרמיניסטי אחד לפי NavTickInput.
+        עבור dt_sec <= 0 או קלט לא חוקי, אינו מקדם שעון ומחזיר את הפתרון התקף האחרון.
+        """
+        chk = validate_nav_tick_input(tick_input)
+        if not chk.valid or chk.tick_input is None:
+            self.last_error = chk.reason
+            return self.last_solution
+
+        valid_tick = chk.tick_input
+        self.rejected_samples_total += chk.rejected_samples
+        dt_sec = valid_tick.dt_sec
+        samples: tuple[GpsSample, ...] = valid_tick.gps_samples
+
+        has_valid_fix = len(samples) > 0
+        if has_valid_fix:
+            for sample in samples:
+                if self._has_fix_ever:
+                    seg_m = haversine_distance_m(self._lat, self._lon, sample.lat, sample.lon)
+                    if math.isfinite(seg_m) and seg_m >= 0.0:
+                        self._distance_km += seg_m / 1000.0
+                    if self._last_alt_m is not None and math.isfinite(sample.alt_m):
+                        d_alt = sample.alt_m - self._last_alt_m
+                        if d_alt > 0.0:
+                            self._elev_gain_m += d_alt
+                else:
+                    self._origin_lat = sample.lat
+                    self._origin_lon = sample.lon
+                    self._has_fix_ever = True
+
+                self._lat = sample.lat
+                self._lon = sample.lon
+                self._last_alt_m = sample.alt_m
+                self._speed_kmh = max(0.0, sample.speed_mps * 3.6)
+                self._heading_deg = smooth_angle_deg(
+                    self._heading_deg,
+                    sample.bearing_deg,
+                    alpha=self.heading_alpha,
+                )
+
+            self._gps_lost_sec = 0.0
+            self._pos_uncertainty_m = 2.0
+            self._gps_status = NavGpsStatus.GPS
+        else:
+            self._gps_lost_sec += dt_sec
+            if self._gps_lost_sec <= self.gps_loss_limit_sec:
+                self._gps_status = NavGpsStatus.IMU
+            else:
+                self._gps_status = NavGpsStatus.NAV_FAIL
+
+            # התבדרות אי-ודאות עתידית (IMU / Dead-Reckoning) ללא עצירת הקלטה או קריסה
+            speed_mps = max(0.0, self._speed_kmh / 3.6)
+            if speed_mps > 0.0 and self._has_fix_ever:
+                step_dist_m = speed_mps * dt_sec
+                rad = math.radians(self._heading_deg)
+                east_m = math.sin(rad) * step_dist_m
+                north_m = math.cos(rad) * step_dist_m
+                self._lat, self._lon = meters_to_latlon(self._lat, self._lon, east_m, north_m)
+                self._distance_km += step_dist_m / 1000.0
+            else:
+                self._speed_kmh = 0.0
+
+            drift_rate_mps = 0.35 if self._gps_status == NavGpsStatus.IMU else 1.2
+            self._pos_uncertainty_m = min(5000.0, self._pos_uncertainty_m + drift_rate_mps * dt_sec)
+
+        effective_zoom = (
+            DEFAULT_WIDE_ZOOM_LEVEL if not self._has_fix_ever else valid_tick.zoom_level
+        )
+        return self._compose_and_guard_solution(zoom_level=effective_zoom)
