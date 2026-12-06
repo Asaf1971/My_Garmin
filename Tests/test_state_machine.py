@@ -367,6 +367,103 @@ class NavigationStateMachineTests(unittest.TestCase):
 
         self.assertFalse(machine.handle_event("NOT_AN_EVENT"))
 
+    def test_bl11_tier_one_long_press_stops_active_or_paused_recording(self):
+        for substate in (NavSubState.RECORDING, NavSubState.PAUSED):
+            for hold_ms in (1000, 2999):
+                with self.subTest(substate=substate, hold_ms=hold_ms):
+                    machine = NavigationStateMachine()
+                    machine.transition_to(SystemState.MAIN_MENU)
+                    machine.transition_to(SystemState.NAV_RECORDING)
+                    machine.toggle_record_or_pause(10)
+                    if substate == NavSubState.PAUSED:
+                        machine.handle_event("TOGGLE_RECORD")
+                    machine.recorded_points = [10, 11]
+                    initial_session = machine.session_counter
+
+                    self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": hold_ms}))
+                    self.assertEqual(machine.state, SystemState.NAV_RECORDING)
+                    self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
+                    self.assertEqual(machine.session_counter, initial_session + 1)
+                    self.assertEqual(machine.recorded_points, [])
+
+    def test_bl11_stop_record_action_does_not_power_off_idle_nav(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.transition_to(SystemState.NAV_RECORDING)
+
+        self.assertTrue(machine.handle_event("STOP_RECORD"))
+        self.assertEqual(machine.state, SystemState.NAV_RECORDING)
+        self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
+
+    def test_bl11_tier_two_stops_closes_and_powers_off_from_active_nav(self):
+        class FakeGpxRecorder:
+            def __init__(self):
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        for substate in (NavSubState.RECORDING, NavSubState.PAUSED):
+            for event_type in ("BTN_TOP_POWER_OFF", "BTN_TOP_LONG"):
+                with self.subTest(substate=substate, event_type=event_type):
+                    machine = NavigationStateMachine()
+                    machine.transition_to(SystemState.MAIN_MENU)
+                    machine.transition_to(SystemState.NAV_RECORDING)
+                    machine.toggle_record_or_pause(10)
+                    if substate == NavSubState.PAUSED:
+                        machine.handle_event("TOGGLE_RECORD")
+                    machine.recorded_points = [10, 11]
+                    recorder = FakeGpxRecorder()
+                    machine.gpx_recorder = recorder
+                    initial_session = machine.session_counter
+
+                    payload = {"hold_ms": 3000} if event_type == "BTN_TOP_LONG" else {}
+                    self.assertTrue(machine.handle_event(event_type, payload))
+                    self.assertTrue(recorder.closed)
+                    self.assertEqual(machine.session_counter, initial_session + 1)
+                    self.assertEqual(machine.recorded_points, [])
+                    self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
+                    self.assertEqual(machine.state, SystemState.POWER_OFF)
+
+    def test_bl11_tier_two_powers_off_in_nav_for_low_and_safe_power(self):
+        for power_level in (PowerLevel.LOW_POWER, PowerLevel.SAFE_MODE):
+            for substate in (NavSubState.IDLE_NAV, NavSubState.RECORDING, NavSubState.PAUSED):
+                with self.subTest(power_level=power_level, substate=substate):
+                    machine = NavigationStateMachine()
+                    machine.power_level = power_level
+                    machine.transition_to(SystemState.MAIN_MENU)
+                    machine.transition_to(SystemState.NAV_RECORDING)
+                    if substate in (NavSubState.RECORDING, NavSubState.PAUSED):
+                        machine.toggle_record_or_pause(10)
+                        if substate == NavSubState.PAUSED:
+                            machine.handle_event("TOGGLE_RECORD")
+                        machine.recorded_points = [10]
+
+                    self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+                    self.assertEqual(machine.state, SystemState.POWER_OFF)
+                    if substate in (NavSubState.RECORDING, NavSubState.PAUSED):
+                        self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
+                        self.assertEqual(machine.recorded_points, [])
+
+    def test_bl11_tier_two_is_blocked_in_power_on_and_firmware_update(self):
+        for state in (SystemState.POWER_ON, SystemState.FIRMWARE_UPDATE):
+            with self.subTest(state=state):
+                machine = NavigationStateMachine()
+                machine.state = state
+                self.assertFalse(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+                self.assertEqual(machine.state, state)
+
+    def test_bl11_tier_two_wakes_from_power_off_to_power_on(self):
+        machine = NavigationStateMachine()
+        machine.state = SystemState.POWER_OFF
+        machine.boot_elapsed_sec = 99.0
+        machine.error_message = "old error"
+
+        self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+        self.assertEqual(machine.state, SystemState.POWER_ON)
+        self.assertEqual(machine.boot_elapsed_sec, 0.0)
+        self.assertEqual(machine.error_message, "")
+
 
 if __name__ == "__main__":
     unittest.main()

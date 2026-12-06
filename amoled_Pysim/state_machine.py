@@ -3,6 +3,7 @@ from enum import Enum
 
 class SystemState(Enum):
     POWER_ON = "POWER_ON"
+    POWER_OFF = "POWER_OFF"
     MAIN_MENU = "MAIN_MENU"
     NAV_RECORDING = "NAV_RECORDING"
     SETTINGS = "SETTINGS"
@@ -31,6 +32,7 @@ class NavigationStateMachine:
     LOW_POWER_EXIT_PCT: float = 35.0
     LOW_POWER_MIN_BRIGHTNESS_PCT: int = 20
     SAFE_MODE_ENTER_VOLT: float = 2.4
+    POWER_OFF_HOLD_MIN_MS: int = 3000
 
     def __init__(self, boot_duration_sec: float = 1.0):
         self.boot_duration_sec = boot_duration_sec
@@ -101,6 +103,19 @@ class NavigationStateMachine:
         if target_state == self.state:
             return False
 
+        if target_state == SystemState.POWER_OFF:
+            if self.state in (SystemState.POWER_ON, SystemState.FIRMWARE_UPDATE):
+                print(f"[FSM BLOCKED] {self.state.value} -> {target_state.value}")
+                return False
+            old = self.state
+            self._on_exit_state(old, target_state)
+            self.prev_state = old
+            self.state = target_state
+            self._on_enter_state(target_state, from_state=old)
+            note = f" ({reason})" if reason else ""
+            print(f"[FSM] {old.value} -> {target_state.value}{note}")
+            return True
+
         # חסימת כניסה לעדכון קושחה מתוך ניווט או כשרמת ההספק אינה NORMAL
         if target_state == SystemState.FIRMWARE_UPDATE:
             if self.state not in (SystemState.MAIN_MENU, SystemState.SETTINGS):
@@ -111,6 +126,7 @@ class NavigationStateMachine:
                 return False
 
         allowed = {
+            SystemState.POWER_OFF: {SystemState.POWER_ON},
             SystemState.POWER_ON: {SystemState.MAIN_MENU, SystemState.ERROR},
             SystemState.MAIN_MENU: {
                 SystemState.NAV_RECORDING,
@@ -170,6 +186,46 @@ class NavigationStateMachine:
         if event_type == "TICK":
             self.update(float(payload.get("dt_sec", 0.0)))
             return True
+        if event_type in ("BTN_TOP_LONG", "BTN_TOP_POWER_OFF"):
+            hold_ms = payload.get("hold_ms", 0)
+            if isinstance(hold_ms, bool) or not isinstance(hold_ms, int):
+                return False
+            power_off_action = event_type == "BTN_TOP_POWER_OFF" or hold_ms >= self.POWER_OFF_HOLD_MIN_MS
+
+            if self.state == SystemState.POWER_OFF:
+                if power_off_action:
+                    return self.transition_to(SystemState.POWER_ON, "Wake from power-off")
+                return False
+
+            if power_off_action:
+                if (
+                    self.state == SystemState.NAV_RECORDING
+                    and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
+                ):
+                    self.stop_recording()
+                if self.state in (
+                    SystemState.MAIN_MENU,
+                    SystemState.NAV_RECORDING,
+                    SystemState.SETTINGS,
+                    SystemState.ERROR,
+                ):
+                    return self.transition_to(SystemState.POWER_OFF, "Top-button power-off")
+                return False
+
+            if (
+                1000 <= hold_ms < self.POWER_OFF_HOLD_MIN_MS
+                and self.state == SystemState.NAV_RECORDING
+                and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
+            ):
+                self.stop_recording()
+            return True
+        if event_type == "STOP_RECORD":
+            if (
+                self.state == SystemState.NAV_RECORDING
+                and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
+            ):
+                self.stop_recording()
+            return True
         if event_type == "TRANSITION":
             target = payload.get("target_state")
             if isinstance(target, str):
@@ -177,9 +233,6 @@ class NavigationStateMachine:
             return self.transition_to(target, str(payload.get("reason", "")))
         if event_type == "TOGGLE_RECORD":
             self.toggle_record_or_pause(payload.get("point_idx"))
-            return True
-        if event_type == "STOP_RECORD":
-            self.stop_recording()
             return True
         if event_type == "GPS_FIX":
             point_idx = payload.get("point_idx")
@@ -230,6 +283,12 @@ class NavigationStateMachine:
             self.nav_substate = NavSubState.IDLE_NAV
             self._nav_substate_before_menu = NavSubState.IDLE_NAV
             self.recorded_points = []
+            for recorder_name in ("gpx_recorder", "_gpx_recorder"):
+                recorder = getattr(self, recorder_name, None)
+                if recorder is not None:
+                    close = getattr(recorder, "close", None)
+                    if callable(close):
+                        close()
 
     def on_new_track_sample(self, point_idx: int):
         if self.state == SystemState.NAV_RECORDING and self.nav_substate == NavSubState.RECORDING:

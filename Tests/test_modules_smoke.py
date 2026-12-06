@@ -305,9 +305,14 @@ class ModuleSmokeTests(unittest.TestCase):
         [message] = queue.pop_all()
         self.assertEqual(message.msg_type, "GPS_FIX")
         self.assertEqual(
-            message.payload,
+            {
+                key: value
+                for key, value in message.payload.items()
+                if key != "gps_sample"
+            },
             {"point": point, "seq": 4, "age_sec": 0.25},
         )
+        self.assertIs(message.payload["gps_sample"], bridge.last_sample)
         self.assertEqual(message.sim_time_s, 12.0)
 
     def test_budget_simulator_reports_overruns_and_limits(self):

@@ -98,6 +98,7 @@ class MessageAndSnapshotProtocolTests(unittest.TestCase):
         )
         self.assertEqual((comm.ZOOM_MIN_LEVEL, comm.ZOOM_MAX_LEVEL), (11, 16))
         self.assertEqual(comm.LONG_PRESS_MIN_MS, 1000)
+        self.assertEqual(comm.POWER_OFF_HOLD_MIN_MS, 3000)
         self.assertEqual(comm.DEFAULT_OVERLAY_TIMEOUT_MS, 3000)
         self.assertEqual(comm.DEFAULT_OVERLAY_STEP, 1)
 
@@ -210,11 +211,41 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                 (comm.LONG_PRESS_MIN_MS - 1, comm.RouteStatus.IGNORED),
                 (comm.LONG_PRESS_MIN_MS, comm.RouteStatus.ROUTED),
                 (comm.LONG_PRESS_MIN_MS + 1, comm.RouteStatus.ROUTED),
+                (2999, comm.RouteStatus.ROUTED),
+                (3000, comm.RouteStatus.ROUTED),
+                (5000, comm.RouteStatus.ROUTED),
             ):
                 with self.subTest(event_type=event_type, hold_ms=hold_ms):
                     payload = {"timestamp_ms": 20, "hold_ms": hold_ms}
                     result = comm.route_ui_event(make_event(event_type, payload))
                     self.assertEqual(result.status, expected)
+
+        for hold_ms, expected_command in (
+            (1000, "STOP_RECORD"),
+            (2999, "STOP_RECORD"),
+            (3000, "BTN_TOP_POWER_OFF"),
+            (5000, "BTN_TOP_POWER_OFF"),
+        ):
+            with self.subTest(hold_ms=hold_ms):
+                result = comm.route_ui_event(
+                    make_event(
+                        comm.UiEventType.BTN_TOP_LONG,
+                        {"timestamp_ms": 20, "hold_ms": hold_ms},
+                    )
+                )
+                self.assertEqual(result.status, comm.RouteStatus.ROUTED)
+                self.assertEqual(result.command_type, expected_command)
+
+        for invalid_hold_ms in (True, "3000", 1000.5, None):
+            with self.subTest(invalid_hold_ms=invalid_hold_ms):
+                result = comm.route_ui_event(
+                    make_event(
+                        comm.UiEventType.BTN_TOP_LONG,
+                        {"timestamp_ms": 20, "hold_ms": invalid_hold_ms},
+                    )
+                )
+                self.assertEqual(result.status, comm.RouteStatus.REJECTED)
+                self.assertIsNone(result.command_type)
 
         bottom_short = comm.route_ui_event(make_event(comm.UiEventType.BTN_BOTTOM_SHORT))
         self.assertEqual(bottom_short.status, comm.RouteStatus.ROUTED)
