@@ -8,10 +8,13 @@ from typing import Any
 try:
     from amoled_Pysim.comm_and_io import (
         GpsSample,
+        MapOrientation,
         NavGpsStatus,
         NavSolution,
         NavSolutionGuard,
         NavTickInput,
+        UiEvent,
+        UiEventType,
         ZOOM_MAX_LEVEL,
         ZOOM_MIN_LEVEL,
         validate_nav_tick_input,
@@ -19,10 +22,13 @@ try:
 except ModuleNotFoundError:
     from comm_and_io import (
         GpsSample,
+        MapOrientation,
         NavGpsStatus,
         NavSolution,
         NavSolutionGuard,
         NavTickInput,
+        UiEvent,
+        UiEventType,
         ZOOM_MAX_LEVEL,
         ZOOM_MIN_LEVEL,
         validate_nav_tick_input,
@@ -36,6 +42,7 @@ SIM_TO_OSM_ZOOM = [11, 12, 13, 14, 15, 16]
 MAX_RAM_TILES = 5
 TICK_SECONDS = 1.0
 HEADING_SMOOTH_FACTOR = 0.18
+HEADING_JITTER_THRESHOLD_DEG = 1.0
 BOUNDARY_EPS = 1e-9
 
 # --- סף מכונת מצבי GPS תלת-מצבית וערכי ברירת מחדל ללא אות (BL-10 / BL-13) ---
@@ -60,6 +67,20 @@ def calc_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
 def smooth_angle_deg(current_deg: float, target_deg: float, alpha: float = HEADING_SMOOTH_FACTOR) -> float:
     diff = ((target_deg - current_deg + 180.0) % 360.0) - 180.0
     return (current_deg + diff * alpha) % 360.0
+
+
+def damp_heading_deg(
+    current_deg: float,
+    target_deg: float,
+    *,
+    threshold_deg: float = HEADING_JITTER_THRESHOLD_DEG,
+    alpha: float = HEADING_SMOOTH_FACTOR,
+) -> float:
+    """Ignore small circular heading changes; otherwise apply circular smoothing."""
+    diff = ((target_deg - current_deg + 180.0) % 360.0) - 180.0
+    if abs(diff) <= max(0.0, threshold_deg):
+        return current_deg % 360.0
+    return smooth_angle_deg(current_deg, target_deg, alpha=alpha)
 
 
 def haversine_distance_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -362,6 +383,7 @@ class NavigationEngine:
 
         self._speed_kmh: float = 0.0
         self._heading_deg: float = 0.0
+        self._map_orientation: MapOrientation = MapOrientation.HEAD_UP
         self._distance_km: float = 0.0
         self._elev_gain_m: float = 0.0
         self._gps_lost_sec: float = 0.0
@@ -396,6 +418,36 @@ class NavigationEngine:
     @property
     def gps_status(self) -> NavGpsStatus:
         return self._gps_status
+
+    @property
+    def map_orientation(self) -> MapOrientation:
+        return self._map_orientation
+
+    def set_map_orientation(self, orientation: MapOrientation | str) -> MapOrientation:
+        if isinstance(orientation, str):
+            orientation = MapOrientation(orientation)
+        if not isinstance(orientation, MapOrientation):
+            raise ValueError(f"Invalid map orientation: {orientation!r}")
+        self._map_orientation = orientation
+        return orientation
+
+    def toggle_map_orientation(self) -> MapOrientation:
+        if self._map_orientation == MapOrientation.HEAD_UP:
+            self._map_orientation = MapOrientation.NORTH_UP
+        else:
+            self._map_orientation = MapOrientation.HEAD_UP
+        return self._map_orientation
+
+    def handle_ui_event(self, event: UiEvent | str | UiEventType) -> bool:
+        event_type = event.event_type if isinstance(event, UiEvent) else event
+        if isinstance(event_type, UiEventType):
+            event_name = event_type.name
+        else:
+            event_name = str(event_type)
+        if event_name != UiEventType.TOGGLE_MAP_ORIENTATION.name:
+            return False
+        self.toggle_map_orientation()
+        return True
 
     @property
     def last_solution(self) -> NavSolution:
@@ -486,6 +538,7 @@ class NavigationEngine:
         self.rejected_samples_total += chk.rejected_samples
         dt_sec = valid_tick.dt_sec
         samples: tuple[GpsSample, ...] = valid_tick.gps_samples
+        self.set_map_orientation(valid_tick.map_orientation)
 
         has_valid_fix = len(samples) > 0
         if has_valid_fix:
@@ -507,11 +560,18 @@ class NavigationEngine:
                 self._lon = sample.lon
                 self._last_alt_m = sample.alt_m
                 self._speed_kmh = max(0.0, sample.speed_mps * 3.6)
-                self._heading_deg = smooth_angle_deg(
-                    self._heading_deg,
-                    sample.bearing_deg,
-                    alpha=self.heading_alpha,
-                )
+                if self._map_orientation == MapOrientation.HEAD_UP:
+                    self._heading_deg = damp_heading_deg(
+                        self._heading_deg,
+                        sample.bearing_deg,
+                        alpha=self.heading_alpha,
+                    )
+                else:
+                    self._heading_deg = smooth_angle_deg(
+                        self._heading_deg,
+                        sample.bearing_deg,
+                        alpha=self.heading_alpha,
+                    )
 
             self._gps_lost_sec = 0.0
             self._pos_uncertainty_m = 2.0

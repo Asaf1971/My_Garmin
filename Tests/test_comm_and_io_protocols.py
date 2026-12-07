@@ -129,6 +129,55 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                 self.assertTrue(routed.routed)
                 self.assertIsNotNone(routed.command_type)
 
+    def test_non_positive_payload_timestamp_ms_is_rejected(self):
+        timestamped_event_types = (
+            comm.UiEventType.TOGGLE_MAP_ORIENTATION,
+            comm.UiEventType.BTN_TOP_SHORT,
+            comm.UiEventType.BTN_TOP_LONG,
+            comm.UiEventType.MAP_RECENTER,
+            comm.UiEventType.OPEN_SETTINGS,
+        )
+        for event_type in timestamped_event_types:
+            for timestamp_ms in (0, -1):
+                with self.subTest(event_type=event_type, timestamp_ms=timestamp_ms):
+                    payload = valid_payload(event_type)
+                    payload["timestamp_ms"] = timestamp_ms
+                    guarded = comm.guard_ui_event(make_event(event_type, payload))
+                    routed = comm.route_ui_event(make_event(event_type, payload))
+                    self.assertEqual(guarded.status, comm.GuardStatus.INVALID_PAYLOAD)
+                    self.assertEqual(
+                        guarded.reason,
+                        "Invalid timestamp_ms: must be > 0",
+                    )
+                    self.assertEqual(routed.status, comm.RouteStatus.REJECTED)
+                    self.assertIsNone(routed.command_type)
+
+    def test_positive_payload_timestamp_ms_routes_normally(self):
+        for event_type in (
+            comm.UiEventType.TOGGLE_MAP_ORIENTATION,
+            comm.UiEventType.BTN_TOP_SHORT,
+            comm.UiEventType.MAP_RECENTER,
+            comm.UiEventType.OPEN_SETTINGS,
+        ):
+            with self.subTest(event_type=event_type):
+                payload = valid_payload(event_type)
+                payload["timestamp_ms"] = 1
+                guarded = comm.guard_ui_event(make_event(event_type, payload))
+                routed = comm.route_ui_event(make_event(event_type, payload))
+                self.assertEqual(guarded.status, comm.GuardStatus.OK)
+                self.assertEqual(routed.status, comm.RouteStatus.ROUTED)
+
+    def test_negative_event_timestamp_ms_is_rejected(self):
+        event = comm.UiEvent(
+            event_type=comm.UiEventType.TOGGLE_MAP_ORIENTATION,
+            timestamp_ms=-1,
+            payload={"timestamp_ms": 1},
+        )
+        guarded = comm.guard_ui_event(event)
+        routed = comm.route_ui_event(event)
+        self.assertEqual(guarded.status, comm.GuardStatus.INVALID_PAYLOAD)
+        self.assertEqual(routed.status, comm.RouteStatus.REJECTED)
+
     def test_brightness_quantization_and_boundaries(self):
         cases = (
             (-100, 5),
@@ -639,6 +688,82 @@ class GpsStreamingAndNavigationContractTests(unittest.TestCase):
         self.assertTrue(math.isfinite(safe_snapshot.speed_kmh))
         self.assertEqual(safe_snapshot.lat, accepted.lat)
         self.assertEqual(safe_snapshot.batt_pct, 0)
+
+    def test_capture_solution_snapshot_valid_solution_and_orientation(self):
+        candidate = comm.NavSolution(
+            lat=47.25,
+            lon=8.25,
+            speed_kmh=18.0,
+            heading_deg=361.0,
+            distance_km=2.5,
+        )
+        snapshot = comm.capture_solution_snapshot(
+            candidate,
+            state="NAV_RECORDING",
+            batt_pct=81,
+            map_orientation=comm.MapOrientation.NORTH_UP,
+        )
+
+        self.assertEqual(snapshot.lat, 47.25)
+        self.assertEqual(snapshot.lon, 8.25)
+        self.assertAlmostEqual(snapshot.heading_deg, 1.0)
+        self.assertEqual(snapshot.map_orientation, comm.MapOrientation.NORTH_UP.value)
+        self.assertEqual(snapshot.state, "NAV_RECORDING")
+        self.assertEqual(snapshot.batt_pct, 81)
+
+    def test_capture_solution_snapshot_invalid_solution_falls_back_and_faults(self):
+        accepted = comm.NavSolution(
+            lat=47.0,
+            lon=8.0,
+            speed_kmh=12.0,
+            heading_deg=90.0,
+            gps_status=comm.NavGpsStatus.GPS,
+        )
+        guard = comm.NavSolutionGuard(accepted)
+        fallback_snapshot = comm.build_render_snapshot(
+            accepted,
+            state="NAV_RECORDING",
+            batt_pct=70,
+        )
+        invalid = comm.NavSolution(
+            lat=47.0,
+            lon=8.0,
+            speed_kmh=math.nan,
+            heading_deg=0.0,
+        )
+
+        snapshot = comm.capture_solution_snapshot(
+            invalid,
+            guard=guard,
+            fallback_snapshot=fallback_snapshot,
+            map_orientation=comm.MapOrientation.NORTH_UP,
+        )
+
+        self.assertEqual(snapshot.heading_deg, accepted.heading_deg)
+        self.assertEqual(snapshot.map_orientation, comm.MapOrientation.NORTH_UP.value)
+        self.assertEqual(snapshot.lat, accepted.lat)
+        self.assertEqual(guard.fault_count, 1)
+        self.assertEqual(guard.last_valid, accepted)
+
+    def test_capture_solution_snapshot_none_candidate_uses_fallback_or_default(self):
+        guard = comm.NavSolutionGuard()
+        fallback_snapshot = comm.RenderSnapshot(
+            state="NAV_PAUSED",
+            batt_pct=55,
+            map_orientation=comm.MapOrientation.NORTH_UP.value,
+        )
+
+        snapshot = comm.capture_solution_snapshot(
+            None,
+            guard=guard,
+            fallback_snapshot=fallback_snapshot,
+            map_orientation=comm.MapOrientation.NORTH_UP,
+        )
+        self.assertEqual(snapshot, fallback_snapshot)
+        self.assertEqual(guard.fault_count, 1)
+
+        default_snapshot = comm.capture_solution_snapshot(None)
+        self.assertEqual(default_snapshot.gps_status, comm.NavGpsStatus.NAV_FAIL)
 
 
 if __name__ == "__main__":

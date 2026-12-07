@@ -170,6 +170,10 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
     """מאמת אירוע קלט מול חוזה ההודעה, מנרמל ערכים ומסנן קלט חסום-מצב ללא קריסה."""
     if not isinstance(event, UiEvent) or not isinstance(event.event_type, UiEventType):
         return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid UiEvent instance or type")
+    if isinstance(event.timestamp_ms, bool) or not isinstance(event.timestamp_ms, int):
+        return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid timestamp_ms")
+    if event.timestamp_ms < 0:
+        return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid timestamp_ms: must be >= 0")
 
     payload = dict(event.payload) if isinstance(event.payload, dict) else {}
 
@@ -179,6 +183,17 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
             return GuardResult(GuardStatus.INVALID_PAYLOAD, reason=f"Missing required field: {key}")
         value = payload[key]
         expected_type = UI_EVENT_PAYLOAD_SCHEMAS[event.event_type][key]
+        if key == "timestamp_ms":
+            if isinstance(value, bool) or not isinstance(value, int):
+                return GuardResult(
+                    GuardStatus.INVALID_PAYLOAD,
+                    reason="Invalid type for field: timestamp_ms",
+                )
+            if value <= 0:
+                return GuardResult(
+                    GuardStatus.INVALID_PAYLOAD,
+                    reason="Invalid timestamp_ms: must be > 0",
+                )
         if expected_type is int and key in ("pct", "brightness_pct", "zoom", "hold_ms"):
             valid_type = (
                 not isinstance(value, bool)
@@ -648,6 +663,28 @@ def build_render_snapshot(
         active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
         pan_active=bool(pan_active),
     )
+
+
+def capture_solution_snapshot(
+    candidate_solution: NavSolution | object | None,
+    guard: NavSolutionGuard | None = None,
+    fallback_snapshot: RenderSnapshot | None = None,
+    **snapshot_kwargs: Any,
+) -> RenderSnapshot:
+    """Safely capture a nav solution through the guard and build a render snapshot."""
+    solution_guard = guard if isinstance(guard, NavSolutionGuard) else NavSolutionGuard()
+    accepted_solution = solution_guard.accept_or_fallback(candidate_solution)
+
+    try:
+        return build_render_snapshot(
+            accepted_solution,
+            fallback_snapshot=fallback_snapshot,
+            **snapshot_kwargs,
+        )
+    except (TypeError, ValueError):
+        if fallback_snapshot is not None:
+            return fallback_snapshot
+        return build_render_snapshot(None, fallback_snapshot=None, **snapshot_kwargs)
 
 
 @dataclass

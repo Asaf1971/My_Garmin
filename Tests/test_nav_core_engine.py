@@ -13,7 +13,12 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from amoled_Pysim import nav_core
-from amoled_Pysim.comm_and_io import GpsSample, NavGpsStatus, NavTickInput
+from amoled_Pysim.comm_and_io import (
+    GpsSample,
+    MapOrientation,
+    NavGpsStatus,
+    NavTickInput,
+)
 from amoled_Pysim.state_machine import (
     NavSubState,
     NavigationStateMachine,
@@ -53,6 +58,46 @@ def tick(dt_sec, sim_time_sec, gps_samples=(), zoom_level=14):
         gps_samples=tuple(gps_samples),
         zoom_level=zoom_level,
     )
+
+
+class NavigationEngineMapOrientationTests(unittest.TestCase):
+    def test_map_orientation_toggles_cleanly_and_handles_toggle_event(self):
+        engine = nav_core.NavigationEngine(last_known_pos=(47.0, 8.0))
+        self.assertEqual(engine.map_orientation, MapOrientation.HEAD_UP)
+
+        self.assertEqual(
+            engine.toggle_map_orientation(),
+            MapOrientation.NORTH_UP,
+        )
+        self.assertEqual(engine.map_orientation, MapOrientation.NORTH_UP)
+
+        self.assertTrue(engine.handle_ui_event("TOGGLE_MAP_ORIENTATION"))
+        self.assertEqual(engine.map_orientation, MapOrientation.HEAD_UP)
+
+        engine.handle_ui_event("GPS_FIX")
+        self.assertEqual(engine.map_orientation, MapOrientation.HEAD_UP)
+
+    def test_circular_heading_smoothing_wraps_at_zero_and_three_sixty(self):
+        forward = nav_core.smooth_angle_deg(359.0, 1.0, alpha=0.5)
+        reverse = nav_core.smooth_angle_deg(1.0, 359.0, alpha=0.5)
+        self.assertAlmostEqual(forward, 0.0)
+        self.assertAlmostEqual(reverse, 0.0)
+
+        self.assertAlmostEqual(
+            nav_core.damp_heading_deg(359.0, 359.5),
+            359.0,
+        )
+
+    def test_head_up_heading_damping_rejects_small_jitter(self):
+        engine = nav_core.NavigationEngine(
+            last_known_pos=(47.0, 8.0),
+            heading_alpha=0.5,
+        )
+        engine.set_last_known_pos(47.0, 8.0)
+        engine._heading_deg = 90.0
+
+        jitter = engine.step(tick(1.0, 2.0, (gps_sample(seq=2, bearing_deg=90.5),)))
+        self.assertAlmostEqual(jitter.heading_deg, 90.0)
 
 
 class NavigationEngineGpsLossTests(unittest.TestCase):
