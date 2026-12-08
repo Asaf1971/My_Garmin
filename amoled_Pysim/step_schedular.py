@@ -1,0 +1,210 @@
+"""Deterministic navigation scheduler skeleton for replaying and rendering a route."""
+
+from dataclasses import dataclass
+import math
+from pathlib import Path
+from typing import Iterable
+
+try:
+    from . import nav_core
+    from .Render_display import DisplayFrame, DisplayRenderer
+    from .comm_and_io import (
+        MapOrientation,
+        NavSolutionGuard,
+        NavTickInput,
+        RenderSnapshot,
+        capture_solution_snapshot,
+        load_track_points,
+        point_dict_to_gps_sample,
+    )
+    from .state_machine import NavigationStateMachine, NavSubState, SystemState
+except ImportError:
+    import nav_core
+    from Render_display import DisplayFrame, DisplayRenderer
+    from comm_and_io import (
+        MapOrientation,
+        NavSolutionGuard,
+        NavTickInput,
+        RenderSnapshot,
+        capture_solution_snapshot,
+        load_track_points,
+        point_dict_to_gps_sample,
+    )
+    from state_machine import NavigationStateMachine, NavSubState, SystemState
+
+
+FALLBACK_ROUTE_POINTS = (
+    {"lat": 47.0000, "lon": 8.0000, "ele": 400.0, "speed_mps": 4.0, "bearing_deg": 45.0},
+    {"lat": 47.0003, "lon": 8.0003, "ele": 402.0, "speed_mps": 4.2, "bearing_deg": 45.0},
+    {"lat": 47.0006, "lon": 8.0006, "ele": 404.0, "speed_mps": 4.0, "bearing_deg": 45.0},
+)
+
+
+@dataclass(frozen=True)
+class StepResult:
+    sim_time_sec: float
+    system_state: SystemState
+    route_index: int
+    solution: nav_core.NavSolution
+    snapshot: RenderSnapshot
+    frame: DisplayFrame
+
+
+class StepScheduler:
+    """A no-clock scheduler; all progress is driven explicitly by ``run_step``."""
+
+    def __init__(
+        self,
+        route_path: Path | str | None = None,
+        *,
+        route_points: Iterable[dict] | None = None,
+        navigation_engine: nav_core.NavigationEngine | None = None,
+        state_machine: NavigationStateMachine | None = None,
+        renderer: DisplayRenderer | None = None,
+        boot_duration_sec: float = 1.0,
+        zoom_level: int = 14,
+    ):
+        if route_points is not None:
+            self.route_points = tuple(dict(point) for point in route_points)
+        elif route_path is not None:
+            self.route_points = tuple(load_track_points(route_path))
+        else:
+            self.route_points = tuple(dict(point) for point in FALLBACK_ROUTE_POINTS)
+        if not self.route_points:
+            raise ValueError("The route must contain at least one GPS point")
+
+        self.navigation_engine = navigation_engine or nav_core.NavigationEngine()
+        self.state_machine = state_machine or NavigationStateMachine(
+            boot_duration_sec=boot_duration_sec,
+        )
+        self.zoom_level = int(zoom_level)
+        self.map_orientation = MapOrientation.HEAD_UP
+        self.sim_time_sec = 0.0
+        self.route_index = -1
+        self.solution_guard = NavSolutionGuard()
+        self._fallback_snapshot: RenderSnapshot | None = None
+        self.renderer = renderer or DisplayRenderer()
+        self.renderer.set_orientation_toggle_handler(self.toggle_map_orientation)
+
+    def set_map_orientation(self, orientation: MapOrientation | str) -> MapOrientation:
+        self.map_orientation = (
+            orientation if isinstance(orientation, MapOrientation) else MapOrientation(orientation)
+        )
+        self.navigation_engine.set_map_orientation(self.map_orientation)
+        return self.map_orientation
+
+    def toggle_map_orientation(self) -> MapOrientation:
+        self.map_orientation = self.navigation_engine.toggle_map_orientation()
+        return self.map_orientation
+
+    def handle_display_click(self, position: tuple[int, int]) -> bool:
+        return self.renderer.handle_click(position)
+
+    def _advance_system_state(self, dt_sec: float) -> None:
+        if self.state_machine.state == SystemState.POWER_ON:
+            self.state_machine.update(dt_sec)
+        if self.state_machine.state == SystemState.MAIN_MENU:
+            self.state_machine.transition_to(
+                SystemState.NAV_RECORDING,
+                "E2E route scheduler startup",
+            )
+
+    def _next_route_sample(self, sim_time_sec: float):
+        if self.route_index < len(self.route_points) - 1:
+            self.route_index += 1
+        point = self.route_points[self.route_index]
+        return point_dict_to_gps_sample(
+            point,
+            source="GPX",
+            seq=self.route_index + 1,
+            timestamp_sec=sim_time_sec,
+        )
+
+    def run_step(
+        self,
+        dt_sec: float = 1.0,
+        *,
+        sim_time_sec: float | None = None,
+        toggle_orientation: bool = False,
+        map_orientation: MapOrientation | str | None = None,
+    ) -> StepResult:
+        """Advance one deterministic frame; source, overlay, and budget hooks can be added here."""
+        if isinstance(dt_sec, bool) or not isinstance(dt_sec, (int, float)):
+            raise ValueError("dt_sec must be a finite positive number")
+        dt_sec = float(dt_sec)
+        if not math.isfinite(dt_sec) or dt_sec <= 0.0:
+            raise ValueError("dt_sec must be a finite positive number")
+        if toggle_orientation and map_orientation is not None:
+            raise ValueError("Specify either toggle_orientation or map_orientation, not both")
+
+        next_sim_time = (
+            self.sim_time_sec + dt_sec
+            if sim_time_sec is None
+            else float(sim_time_sec)
+        )
+        if (
+            not math.isfinite(next_sim_time)
+            or next_sim_time < self.sim_time_sec
+        ):
+            raise ValueError("sim_time_sec must be finite and non-decreasing")
+        self.sim_time_sec = next_sim_time
+
+        if toggle_orientation:
+            self.toggle_map_orientation()
+        elif map_orientation is not None:
+            self.set_map_orientation(map_orientation)
+
+        self._advance_system_state(dt_sec)
+        sample = self._next_route_sample(self.sim_time_sec)
+        tick = NavTickInput(
+            dt_sec=dt_sec,
+            sim_time_sec=self.sim_time_sec,
+            gps_samples=(sample,),
+            map_orientation=self.map_orientation,
+            zoom_level=self.zoom_level,
+            pan_offset_px=tuple(self.state_machine.pan_offset_px),
+        )
+        solution = self.navigation_engine.step(tick)
+        if self.state_machine.nav_substate == NavSubState.RECORDING:
+            self.state_machine.on_new_track_sample(self.route_index)
+
+        snapshot = capture_solution_snapshot(
+            solution,
+            guard=self.solution_guard,
+            fallback_snapshot=self._fallback_snapshot,
+            state=self.state_machine.state.value,
+            batt_pct=100,
+            map_orientation=self.map_orientation,
+            rec_state=self.state_machine.nav_substate.value,
+            brightness_pct=self.state_machine.brightness_pct,
+            zoom=self.zoom_level,
+            pan_active=self.state_machine.pan_active,
+        )
+        self._fallback_snapshot = snapshot
+        frame = self.renderer.render(
+            snapshot,
+            route_points=self.route_points,
+            active_tiles=solution.active_tiles,
+        )
+        return StepResult(
+            sim_time_sec=self.sim_time_sec,
+            system_state=self.state_machine.state,
+            route_index=self.route_index,
+            solution=solution,
+            snapshot=snapshot,
+            frame=frame,
+        )
+
+
+def run_e2e_route(
+    route_path: Path | str | None = None,
+    *,
+    steps: int,
+    dt_sec: float = 1.0,
+    scheduler: StepScheduler | None = None,
+) -> list[StepResult]:
+    """Run a bounded deterministic route replay and return every rendered frame."""
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        raise ValueError("steps must be a non-negative integer")
+    runner = scheduler or StepScheduler(route_path)
+    return [runner.run_step(dt_sec) for _ in range(steps)]

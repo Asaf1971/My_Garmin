@@ -1,7 +1,19 @@
+from __future__ import annotations
+
 import argparse
+import math
 import os
-from PIL import Image, ImageDraw, ImageFont, ImageOps
-import numpy as np
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PIL import Image, ImageDraw
+
+SCREEN_W = 368
+SCREEN_H = 448
+TOP_BAR_END_Y = 36
+BOTTOM_BAR_START_Y = 408
+ORIENTATION_CONTROL_BOUNDS = (196, 4, 234, 32)
+MAP_VIEWPORT_BOUNDS = (0, TOP_BAR_END_Y + 1, SCREEN_W, BOTTOM_BAR_START_Y)
 
 # פלטת 3 צבעים עקבית לשורת המידע התחתונה (על רקע שחור מלא #000000)
 COL_DIST = (251, 191, 36, 255)        # זהב / ענבר (#FBBF24) - מרחק (km)
@@ -24,6 +36,8 @@ def _find_ttf_font(bold: bool = True) -> str | None:
 
 
 def _load_scaled_font(size: int, bold: bool = True):
+    from PIL import ImageFont
+
     path = _find_ttf_font(bold=bold)
     if path:
         return ImageFont.truetype(path, size=size)
@@ -41,9 +55,9 @@ def draw_gear_icon(
     color=(255, 255, 255, 255),
 ) -> None:
     for i in range(teeth):
-        ang = np.deg2rad(i * (360.0 / teeth))
-        tx = cx + int((outer_r + 1) * np.cos(ang))
-        ty = cy + int((outer_r + 1) * np.sin(ang))
+        angle = math.radians(i * (360.0 / teeth))
+        tx = cx + int((outer_r + 1) * math.cos(angle))
+        ty = cy + int((outer_r + 1) * math.sin(angle))
         draw.rectangle([(tx - 2, ty - 2), (tx + 2, ty + 2)], fill=color)
     draw.ellipse([(cx - outer_r, cy - outer_r), (cx + outer_r, cy + outer_r)], outline=color, width=2)
     draw.ellipse([(cx - inner_r, cy - inner_r), (cx + inner_r, cy + inner_r)], fill=(0, 0, 0, 255), outline=color, width=1)
@@ -100,7 +114,9 @@ def render_amoled_hud(
     elev_gain_m: int = 340,
     draw_center_box: bool = False,
 ) -> Image.Image:
-    width, height = 368, 448
+    from PIL import Image, ImageDraw, ImageOps
+
+    width, height = SCREEN_W, SCREEN_H
     canvas = ImageOps.fit(map_img.convert("RGB"), (width, height), method=Image.Resampling.LANCZOS)
     draw = ImageDraw.Draw(canvas, "RGBA")
 
@@ -110,7 +126,7 @@ def render_amoled_hud(
     f_bot_unit = _load_scaled_font(12, bold=True)
 
     # 1. שורה עליונה קבועה (y: 0..36) - שחור מלא (#000000) לחיסכון ב-AMOLED
-    top_h = 36
+    top_h = TOP_BAR_END_Y
     draw.rectangle([(0, 0), (width, top_h)], fill=(0, 0, 0, 255))
     draw.line([(0, top_h), (width, top_h)], fill=(51, 65, 85, 255), width=1)
 
@@ -144,7 +160,15 @@ def render_amoled_hud(
     draw.text((134, 12), gps_txt, fill=gps_col, font=f_top_bold)
 
     # פקד מגע ותצוגה חדש: כיוון מפה ליד ה-GPS (x: 196..234, y: 4..32) — חץ (HEAD_UP) / מצפן (NORTH_UP)
-    draw_map_orientation_icon(draw, x0=196, y0=4, x1=234, y1=32, map_orientation=map_orientation)
+    control_x0, control_y0, control_x1, control_y1 = ORIENTATION_CONTROL_BOUNDS
+    draw_map_orientation_icon(
+        draw,
+        x0=control_x0,
+        y0=control_y0,
+        x1=control_x1,
+        y1=control_y1,
+        map_orientation=map_orientation,
+    )
 
     # תגית מצב הקלטה - מוצגת רק ב-REC או PAUSE (לא ב-IDLE)
     if rec_state in ("REC", "PAUSE"):
@@ -153,7 +177,7 @@ def render_amoled_hud(
         draw.text((251, 11), rec_state, fill=rec_col, font=f_top_sm)
 
     # 2. שורה תחתונה קבועה (y: 408..448) - שחור מלא (#000000) + אייקון גלגל שיניים + 3 צבעים
-    bot_y = 408
+    bot_y = BOTTOM_BAR_START_Y
     draw.rectangle([(0, bot_y), (width, height)], fill=(0, 0, 0, 255))
     draw.line([(0, bot_y), (width, bot_y)], fill=(51, 65, 85, 255), width=1)
 
@@ -182,6 +206,8 @@ def render_amoled_hud(
 
 
 def _build_sample_map(width: int = 368, height: int = 448) -> Image.Image:
+    from PIL import Image, ImageDraw
+
     img = Image.new("RGB", (width, height), (28, 36, 46))
     draw = ImageDraw.Draw(img)
     for x in range(0, width, 32):
@@ -193,6 +219,8 @@ def _build_sample_map(width: int = 368, height: int = 448) -> Image.Image:
 
 
 if __name__ == "__main__":
+    from PIL import Image
+
     parser = argparse.ArgumentParser(description="Preview AMOLED 1.8 HUD with Head-Up / North-Up toggle")
     parser.add_argument("--map", type=str, default="", help="Optional path to a map image file")
     parser.add_argument("--out", type=str, default="hud_preview_hu_nu.png", help="Output preview PNG path")
