@@ -14,6 +14,18 @@ TOP_BAR_END_Y = 36
 BOTTOM_BAR_START_Y = 408
 ORIENTATION_CONTROL_BOUNDS = (196, 4, 234, 32)
 REC_STATUS_BOUNDS = (248, 2, 304, 34)
+SETTINGS_CONTROL_BOUNDS = (6, 412, 62, 444)
+SETTINGS_PANEL_BOUNDS = (40, 66, 328, 350)
+SETTINGS_ROW_BOUNDS = {
+    "BRIGHTNESS": (52, 110, 316, 160),
+    "ZOOM": (52, 168, 316, 218),
+    "MAP_ORIENTATION": (52, 226, 316, 276),
+}
+SETTINGS_ADJUSTMENT_BOUNDS = {
+    "BRIGHTNESS": ((244, 118, 270, 152), (278, 118, 304, 152)),
+    "ZOOM": ((244, 176, 270, 210), (278, 176, 304, 210)),
+    "MAP_ORIENTATION": ((244, 234, 270, 268), (278, 234, 304, 268)),
+}
 BRIGHTNESS_OVERLAY_OPEN_BOUNDS = (0, 0, 48, 48)
 BRIGHTNESS_SLIDER_BOUNDS = (8, 70, 56, 340)
 BRIGHTNESS_SLIDER_TRACK_BOUNDS = (42, 106, 42, 314)
@@ -200,6 +212,57 @@ def draw_brightness_overlay(
     draw.text((18, track_y1 - 5), "0", fill=(163, 177, 198, 255), font=font)
 
 
+def draw_settings_panel(
+    draw: ImageDraw.ImageDraw,
+    *,
+    brightness_pct: int,
+    zoom_level: int,
+    map_orientation: str,
+    selected_setting: str,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+) -> None:
+    x0, y0, x1, y1 = SETTINGS_PANEL_BOUNDS
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=9,
+        fill=(7, 15, 27, 248),
+        outline=(71, 85, 105, 255),
+        width=2,
+    )
+    draw.text((60, 80), "SETTINGS", fill=(226, 232, 240, 255), font=font)
+    values = {
+        "BRIGHTNESS": ("Brightness", f"{max(0, min(100, int(brightness_pct)))}%"),
+        "ZOOM": ("Map zoom", f"Z{int(zoom_level)}"),
+        "MAP_ORIENTATION": (
+            "Orientation",
+            "HEAD UP" if map_orientation == "HEAD_UP" else "NORTH UP",
+        ),
+    }
+    for key, (label, value) in values.items():
+        row = SETTINGS_ROW_BOUNDS[key]
+        selected = selected_setting == key
+        draw.rounded_rectangle(
+            [(row[0], row[1]), (row[2], row[3])],
+            radius=5,
+            fill=(20, 37, 54, 255) if selected else (11, 22, 36, 255),
+            outline=(34, 211, 238, 255) if selected else (51, 65, 85, 255),
+            width=1,
+        )
+        draw.text((62, row[1] + 15), label, fill=(226, 232, 240, 255), font=font)
+        draw.text((164, row[1] + 15), value, fill=(125, 211, 252, 255), font=font)
+        decrement, increment = SETTINGS_ADJUSTMENT_BOUNDS[key]
+        for bounds, symbol in ((decrement, "-"), (increment, "+")):
+            draw.rounded_rectangle(
+                [(bounds[0], bounds[1]), (bounds[2], bounds[3])],
+                radius=4,
+                fill=(30, 41, 59, 255),
+                outline=(100, 116, 139, 255),
+                width=1,
+            )
+            draw.text((bounds[0] + 9, bounds[1] + 8), symbol, fill=(255, 255, 255, 255), font=font)
+    draw.text((62, 300), "Tap +/- or use Left/Right", fill=(163, 177, 198, 255), font=font)
+
+
 def render_amoled_hud(
     map_img: Image.Image,
     gps_status: str = "GREEN_FIX",         # "GREEN_FIX" | "YELLOW_IMU" | "RED_NO_FIX"
@@ -218,6 +281,8 @@ def render_amoled_hud(
     zoom_slider_y: int | None = None,
     zoom_min_level: int | None = None,
     zoom_max_level: int | None = None,
+    state: str = "IDLE_NAV",
+    settings_selection: str = "BRIGHTNESS",
 ) -> Image.Image:
     from PIL import Image, ImageDraw, ImageOps
 
@@ -298,6 +363,16 @@ def render_amoled_hud(
         text_x = (x0 + x1 - text_width) // 2 - text_bounds[0]
         text_y = (y0 + y1 - text_height) // 2 - text_bounds[1]
         draw.text((text_x, text_y), rec_label, fill=rec_col, font=f_top_sm)
+
+    if state == "SETTINGS":
+        draw_settings_panel(
+            draw,
+            brightness_pct=brightness_pct,
+            zoom_level=zoom_level,
+            map_orientation=map_orientation,
+            selected_setting=settings_selection,
+            font=_load_scaled_font(12, bold=True),
+        )
 
     if active_overlay == "BRIGHTNESS":
         if brightness_slider_y is None:

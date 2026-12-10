@@ -253,6 +253,72 @@ class DisplayRendererTileTests(unittest.TestCase):
         scaled_size_15 = draw_center_tile(zoom_15)
         self.assertNotEqual(scaled_size_14, scaled_size_15)
 
+    def test_panned_frame_anchors_tiles_and_rider_to_computed_look_point(self):
+        renderer = DisplayRenderer()
+        snapshot = RenderSnapshot(
+            lat=47.0,
+            lon=8.0,
+            heading_deg=35.0,
+            map_orientation=MapOrientation.HEAD_UP.value,
+            pan_active=True,
+            pan_offset_px=(400.0, -30.0),
+        )
+        frame = renderer.render(
+            snapshot,
+            route_points=(
+                {"lat": snapshot.lat, "lon": snapshot.lon},
+                {"lat": 47.0001, "lon": 8.0001},
+            ),
+        )
+
+        zoom_idx = nav_core.zoom_level_to_idx(snapshot.zoom)
+        expected_look = nav_core.compute_look_point_from_pan(
+            snapshot.lat,
+            snapshot.lon,
+            snapshot.pan_offset_px,
+            zoom_idx,
+            frame.width,
+            True,
+            snapshot.heading_deg,
+        )
+        self.assertEqual(frame.look_position, expected_look[:2])
+        self.assertNotEqual(frame.rider_position, (frame.width / 2, frame.height / 2))
+        self.assertEqual(frame.route_points[0], frame.rider_position)
+
+        osm_zoom = nav_core.SIM_TO_OSM_ZOOM[zoom_idx]
+        center_tile = nav_core.resolve_center_tile_and_anchor(
+            frame.look_position[0],
+            frame.look_position[1],
+            osm_zoom,
+        )[:2]
+        loaded = []
+        renderer._load_osm_tile = Mock(
+            side_effect=lambda *args: loaded.append(args[1:])
+        )
+        pygame_module = fake_pygame()
+        renderer._draw_osm_map(
+            pygame_module,
+            FakeSurface((frame.width, frame.height)),
+            frame,
+        )
+        self.assertIn((osm_zoom, *center_tile), loaded)
+
+        recentered = renderer.render(
+            RenderSnapshot(
+                lat=snapshot.lat,
+                lon=snapshot.lon,
+                heading_deg=snapshot.heading_deg,
+                map_orientation=snapshot.map_orientation,
+                pan_active=False,
+                pan_offset_px=(0.0, 0.0),
+            ),
+        )
+        self.assertEqual(recentered.look_position, (snapshot.lat, snapshot.lon))
+        self.assertEqual(
+            recentered.rider_position,
+            (recentered.width / 2, recentered.height / 2),
+        )
+
     def test_smoothscale_value_error_falls_back_to_scale(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             snapshot = RenderSnapshot(

@@ -6,6 +6,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from amoled_Pysim.Render_display import DisplayRenderer
+from amoled_Pysim.comm_and_io import SettingKey, UiEventType
 from amoled_Pysim.step_schedular import StepScheduler
 from amoled_Pysim.state_machine import SystemState
 from amoled_Pysim.ui_controls import UiControlAction
@@ -67,7 +68,8 @@ def main() -> None:
     screen = pygame.display.set_mode((renderer.width, renderer.height))
     pygame.display.set_caption(
         "E2E StepScheduler + Render_display "
-        "(M: map, R: record, top-left: brightness, top-right: zoom, "
+        "(M: map, R: record, S/gear: settings, C: recenter, "
+        "top-left: brightness, top-right: zoom, "
         "hold Up/Down: top/bottom buttons)"
     )
     clock = pygame.time.Clock()
@@ -94,6 +96,30 @@ def main() -> None:
                         manual_toggle = True
                     elif event.key == pygame.K_r:
                         cycle_recording = True
+                    elif event.key == pygame.K_s:
+                        scheduler.toggle_settings()
+                    elif event.key == pygame.K_c:
+                        scheduler.handle_ui_event(UiEventType.MAP_RECENTER)
+                    elif event.key in (pygame.K_LEFT, pygame.K_RIGHT):
+                        if scheduler.state_machine.state == SystemState.SETTINGS:
+                            scheduler.handle_ui_event(
+                                UiEventType.ADJUST_SETTING,
+                                {
+                                    "setting": scheduler.ui_controls.settings_selection,
+                                    "delta": 1 if event.key == pygame.K_RIGHT else -1,
+                                },
+                            )
+                    elif event.key in (pygame.K_1, pygame.K_2, pygame.K_3):
+                        if scheduler.state_machine.state == SystemState.SETTINGS:
+                            setting = {
+                                pygame.K_1: SettingKey.BRIGHTNESS,
+                                pygame.K_2: SettingKey.ZOOM,
+                                pygame.K_3: SettingKey.MAP_ORIENTATION,
+                            }[event.key]
+                            scheduler.handle_ui_event(
+                                UiEventType.SELECT_SETTING,
+                                {"setting": setting},
+                            )
                     elif event.key in (pygame.K_UP, pygame.K_DOWN):
                         button = "TOP" if event.key == pygame.K_UP else "BOTTOM"
                         scheduler.update_button_state(
@@ -110,13 +136,16 @@ def main() -> None:
                             pygame.time.get_ticks(),
                         )
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
-                    action = scheduler.handle_ui_pointer_down(event.pos)
+                    action = scheduler.handle_ui_pointer_down(
+                        event.pos,
+                        pygame.time.get_ticks(),
+                    )
                     if action == UiControlAction.UNHANDLED:
                         renderer.handle_click(event.pos)
                 elif event.type == pygame.MOUSEMOTION:
                     scheduler.handle_ui_pointer_move(event.pos)
                 elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
-                    scheduler.ui_controls.handle_pointer_up()
+                    scheduler.handle_ui_pointer_up(pygame.time.get_ticks())
 
             if not running:
                 break
@@ -178,7 +207,9 @@ def main() -> None:
                 f"{ori} | BRT={result.snapshot.brightness_pct}% | "
                 f"Z={result.snapshot.zoom} | UI={overlay} | "
                 f"REC={result.snapshot.rec_state} | M=map R=record "
-                "| top-left=brightness, top-right=zoom, hold UP/DOWN=buttons"
+                f"| setting={result.snapshot.settings_selection.value} "
+                "| S/gear=settings C=recenter, top-left=brightness, "
+                "top-right=zoom, hold UP/DOWN=buttons"
             )
             pygame.display.flip()
     finally:

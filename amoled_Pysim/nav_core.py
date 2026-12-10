@@ -489,12 +489,28 @@ class NavigationEngine:
         """נקודת כניסה עתידית להזנת IMU (Strapdown + KF) ללא שינוי חוזי comm_and_io."""
         _ = sample
 
-    def _update_tiles_for_solution(self, zoom_level: int) -> tuple[tuple[int, int, int], ...]:
+    def _update_tiles_for_solution(
+        self,
+        zoom_level: int,
+        *,
+        pan_offset_px: tuple[float, float] = (0.0, 0.0),
+        pan_active: bool = False,
+        viewport_width: int = 368,
+    ) -> tuple[tuple[int, int, int], ...]:
         z_idx = zoom_level_to_idx(zoom_level)
         tile_size = TILE_SIZE_M[z_idx]
+        look_lat, look_lon, _ = compute_look_point_from_pan(
+            self._lat,
+            self._lon,
+            pan_offset_px if pan_active else (0.0, 0.0),
+            z_idx,
+            viewport_width,
+            self._map_orientation == MapOrientation.HEAD_UP,
+            self._heading_deg,
+        )
         _, _, selected = select_top5_tiles(
-            lat=self._lat,
-            lon=self._lon,
+            lat=look_lat,
+            lon=look_lon,
             bearing_deg=self._heading_deg,
             zoom_idx=z_idx,
             lat0=self._origin_lat,
@@ -505,8 +521,20 @@ class NavigationEngine:
         self.tile_cache.update_tiles(selected)
         return tuple(selected)
 
-    def _compose_and_guard_solution(self, zoom_level: int) -> NavSolution:
-        self._active_tiles = self._update_tiles_for_solution(zoom_level)
+    def _compose_and_guard_solution(
+        self,
+        zoom_level: int,
+        *,
+        pan_offset_px: tuple[float, float] = (0.0, 0.0),
+        pan_active: bool = False,
+        viewport_width: int = 368,
+    ) -> NavSolution:
+        self._active_tiles = self._update_tiles_for_solution(
+            zoom_level,
+            pan_offset_px=pan_offset_px,
+            pan_active=pan_active,
+            viewport_width=viewport_width,
+        )
         candidate = NavSolution(
             lat=self._lat,
             lon=self._lon,
@@ -601,4 +629,9 @@ class NavigationEngine:
         effective_zoom = (
             DEFAULT_WIDE_ZOOM_LEVEL if not self._has_fix_ever else valid_tick.zoom_level
         )
-        return self._compose_and_guard_solution(zoom_level=effective_zoom)
+        return self._compose_and_guard_solution(
+            zoom_level=effective_zoom,
+            pan_offset_px=valid_tick.pan_offset_px,
+            pan_active=valid_tick.pan_active,
+            viewport_width=valid_tick.viewport_width,
+        )

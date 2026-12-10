@@ -56,6 +56,7 @@ class HudLayout:
     elevation: str
     orientation_label: str
     orientation_control: ControlBounds
+    settings_control: ControlBounds
 
 
 def _build_hud_layout(
@@ -66,10 +67,17 @@ def _build_hud_layout(
     control_x0, control_y0, control_x1, control_y1 = (
         IMOLED_disp.ORIENTATION_CONTROL_BOUNDS
     )
+    settings_x0, settings_y0, settings_x1, settings_y1 = (
+        IMOLED_disp.SETTINGS_CONTROL_BOUNDS
+    )
     x0 = round(control_x0 * width / SCREEN_W)
     y0 = round(control_y0 * height / SCREEN_H)
     x1 = round(control_x1 * width / SCREEN_W)
     y1 = round(control_y1 * height / SCREEN_H)
+    settings_left = round(settings_x0 * width / SCREEN_W)
+    settings_top = round(settings_y0 * height / SCREEN_H)
+    settings_right = round(settings_x1 * width / SCREEN_W)
+    settings_bottom = round(settings_y1 * height / SCREEN_H)
     orientation = (
         "HU ^"
         if snapshot.map_orientation == MapOrientation.HEAD_UP.value
@@ -86,6 +94,12 @@ def _build_hud_layout(
         elevation=f"+{snapshot.elev_gain_m:.0f} m",
         orientation_label=orientation,
         orientation_control=ControlBounds(x0, y0, x1 - x0 + 1, y1 - y0 + 1),
+        settings_control=ControlBounds(
+            settings_left,
+            settings_top,
+            settings_right - settings_left + 1,
+            settings_bottom - settings_top + 1,
+        ),
     )
 
 
@@ -94,6 +108,7 @@ class DisplayFrame:
     width: int
     height: int
     snapshot: RenderSnapshot
+    look_position: tuple[float, float]
     route_points: tuple[tuple[float, float], ...]
     rider_position: tuple[float, float]
     active_tiles: tuple[tuple[int, int, int], ...]
@@ -102,6 +117,10 @@ class DisplayFrame:
     @property
     def orientation_control(self) -> ControlBounds:
         return self.hud.orientation_control
+
+    @property
+    def settings_control(self) -> ControlBounds:
+        return self.hud.settings_control
 
 
 class DisplayRenderer:
@@ -113,6 +132,7 @@ class DisplayRenderer:
         width: int = SCREEN_W,
         height: int = SCREEN_H,
         on_orientation_toggle: Callable[[], object] | None = None,
+        on_settings_toggle: Callable[[], object] | None = None,
         tile_dir: Path | str | None = None,
         mode: Literal["pygame", "hardware"] = "pygame",
         hardware_sink: Callable[[DisplayFrame], object] | None = None,
@@ -124,6 +144,7 @@ class DisplayRenderer:
         self.width = int(width)
         self.height = int(height)
         self.on_orientation_toggle = on_orientation_toggle
+        self.on_settings_toggle = on_settings_toggle
         self.mode = mode
         self.hardware_sink = hardware_sink
         self.tile_dir = (
@@ -140,6 +161,12 @@ class DisplayRenderer:
     ) -> None:
         self.on_orientation_toggle = handler
 
+    def set_settings_toggle_handler(
+        self,
+        handler: Callable[[], object] | None,
+    ) -> None:
+        self.on_settings_toggle = handler
+
     def render(
         self,
         snapshot: RenderSnapshot,
@@ -152,12 +179,26 @@ class DisplayRenderer:
         pixels_per_meter = self.width / nav_core.ZOOM_LEVELS_M[zoom_idx]
         heading_up = snapshot.map_orientation == MapOrientation.HEAD_UP.value
         rotation = snapshot.heading_deg if heading_up else 0.0
+        pan_offset_px = (
+            snapshot.pan_offset_px
+            if snapshot.pan_active
+            else (0.0, 0.0)
+        )
+        look_lat, look_lon, pixels_per_meter = nav_core.compute_look_point_from_pan(
+            snapshot.lat,
+            snapshot.lon,
+            pan_offset_px,
+            zoom_idx,
+            self.width,
+            heading_up,
+            rotation,
+        )
         route_screen_points: list[tuple[float, float]] = []
 
         for point in route_points:
             dx_m, dy_m = nav_core.offset_meters(
-                snapshot.lat,
-                snapshot.lon,
+                look_lat,
+                look_lon,
                 float(point["lat"]),
                 float(point["lon"]),
             )
@@ -173,12 +214,30 @@ class DisplayRenderer:
                 )
             route_screen_points.append((x, y))
 
+        rider_dx_m, rider_dy_m = nav_core.offset_meters(
+            look_lat,
+            look_lon,
+            snapshot.lat,
+            snapshot.lon,
+        )
+        rider_x = center[0] + rider_dx_m * pixels_per_meter
+        rider_y = center[1] - rider_dy_m * pixels_per_meter
+        if heading_up:
+            rider_x, rider_y = nav_core.rotate_screen_around_point(
+                rider_x,
+                rider_y,
+                center[0],
+                center[1],
+                rotation,
+            )
+
         frame = DisplayFrame(
             width=self.width,
             height=self.height,
             snapshot=snapshot,
+            look_position=(look_lat, look_lon),
             route_points=tuple(route_screen_points),
-            rider_position=center,
+            rider_position=(rider_x, rider_y),
             active_tiles=tuple(active_tiles),
             hud=_build_hud_layout(snapshot, self.width, self.height),
         )
@@ -188,11 +247,15 @@ class DisplayRenderer:
         return frame
 
     def handle_click(self, position: tuple[int, int]) -> bool:
-        control = (
-            self._last_frame.orientation_control
+        layout = (
+            self._last_frame.hud
             if self._last_frame is not None
-            else _build_hud_layout(RenderSnapshot(), self.width, self.height).orientation_control
+            else _build_hud_layout(RenderSnapshot(), self.width, self.height)
         )
+        if layout.settings_control.contains(position) and self.on_settings_toggle is not None:
+            self.on_settings_toggle()
+            return True
+        control = layout.orientation_control
         if not control.contains(position) or self.on_orientation_toggle is None:
             return False
         self.on_orientation_toggle()
@@ -240,9 +303,10 @@ class DisplayRenderer:
         for y in range(0, frame.height, 48):
             pygame_module.draw.line(map_layer, grid_color, (0, y), (frame.width, y), 1)
 
+        look_lat, look_lon = frame.look_position
         center_tile_x, center_tile_y, _, _ = nav_core.resolve_center_tile_and_anchor(
-            snapshot.lat,
-            snapshot.lon,
+            look_lat,
+            look_lon,
             osm_zoom,
         )
         diag_m = math.hypot(frame.width, frame.height) / pixels_per_meter
@@ -271,14 +335,14 @@ class DisplayRenderer:
                     osm_zoom,
                 )
                 dx_left, dy_top = nav_core.offset_meters(
-                    snapshot.lat,
-                    snapshot.lon,
+                    look_lat,
+                    look_lon,
                     lat_top,
                     lon_left,
                 )
                 dx_right, dy_bottom = nav_core.offset_meters(
-                    snapshot.lat,
-                    snapshot.lon,
+                    look_lat,
+                    look_lon,
                     lat_bottom,
                     lon_right,
                 )
@@ -308,7 +372,10 @@ class DisplayRenderer:
 
         if snapshot.map_orientation == MapOrientation.HEAD_UP.value:
             map_layer = pygame_module.transform.rotate(map_layer, snapshot.heading_deg)
-        surface.blit(map_layer, map_layer.get_rect(center=(center_x, center_y)))
+        surface.blit(
+            map_layer,
+            map_layer.get_rect(center=(center_x, center_y)),
+        )
 
     def draw(self, surface, frame: DisplayFrame) -> None:
         """Draw a frame using pygame, imported only when a real surface is requested."""
@@ -393,6 +460,12 @@ class DisplayRenderer:
             zoom_slider_y=zoom_level_to_slider_y(snapshot.zoom),
             zoom_min_level=ZOOM_MIN_LEVEL,
             zoom_max_level=ZOOM_MAX_LEVEL,
+            state=snapshot.state,
+            settings_selection=getattr(
+                snapshot.settings_selection,
+                "value",
+                snapshot.settings_selection,
+            ),
             distance_km=snapshot.distance_km,
             speed_kmh=snapshot.speed_kmh,
             elev_gain_m=int(round(snapshot.elev_gain_m)),

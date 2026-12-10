@@ -1,4 +1,5 @@
 from enum import Enum
+import math
 
 try:
     from .comm_and_io import (
@@ -97,12 +98,13 @@ class NavigationStateMachine:
         if new_state == SystemState.POWER_ON:
             self.boot_elapsed_sec = 0.0
             self.error_message = ""
-        elif new_state == SystemState.MAIN_MENU:
+        elif new_state in (SystemState.MAIN_MENU, SystemState.POWER_OFF):
             self.pan_active = False
             self.pan_offset_px = [0.0, 0.0]
         elif new_state == SystemState.NAV_RECORDING:
-            self.pan_active = False
-            self.pan_offset_px = [0.0, 0.0]
+            if from_state != SystemState.SETTINGS:
+                self.pan_active = False
+                self.pan_offset_px = [0.0, 0.0]
             if from_state == SystemState.SETTINGS:
                 pass
             elif from_state == SystemState.MAIN_MENU and self._nav_substate_before_menu != NavSubState.IDLE_NAV:
@@ -123,8 +125,9 @@ class NavigationStateMachine:
 
     def _on_exit_state(self, old_state: SystemState, target_state: SystemState):
         if old_state == SystemState.NAV_RECORDING:
-            self.pan_active = False
-            self.pan_offset_px = [0.0, 0.0]
+            if target_state != SystemState.SETTINGS:
+                self.pan_active = False
+                self.pan_offset_px = [0.0, 0.0]
             if target_state == SystemState.MAIN_MENU:
                 self._nav_substate_before_menu = self.nav_substate
 
@@ -302,9 +305,45 @@ class NavigationStateMachine:
         if event_type == "PAN":
             self.apply_touch_pan(float(payload.get("dx_px", 0.0)), float(payload.get("dy_px", 0.0)))
             return True
+        if event_type == "SET_MAP_PAN":
+            pan = payload.get("pan_offset_px")
+            pan_active = payload.get("pan_active")
+            if (
+                self.state not in (SystemState.NAV_RECORDING, SystemState.SETTINGS)
+                or not isinstance(pan, (tuple, list))
+                or len(pan) != 2
+                or not isinstance(pan_active, bool)
+                or any(
+                    isinstance(value, bool)
+                    or not isinstance(value, (int, float))
+                    or not math.isfinite(float(value))
+                    for value in pan
+                )
+            ):
+                return False
+            self.pan_offset_px = [float(pan[0]), float(pan[1])]
+            self.pan_active = pan_active
+            return True
         if event_type == "RECENTER":
             self.recenter_map()
             return True
+        if event_type == "OPEN_SETTINGS":
+            if self.state not in (SystemState.MAIN_MENU, SystemState.NAV_RECORDING):
+                return False
+            return self.transition_to(SystemState.SETTINGS, "Open settings")
+        if event_type == "CLOSE_SETTINGS":
+            if self.state != SystemState.SETTINGS:
+                return False
+            target = (
+                self.prev_state
+                if self.prev_state in (SystemState.MAIN_MENU, SystemState.NAV_RECORDING)
+                else SystemState.MAIN_MENU
+            )
+            return self.transition_to(target, "Close settings")
+        if event_type == "ADJUST_BRIGHTNESS":
+            if self.state != SystemState.SETTINGS:
+                return False
+            return self.adjust_brightness(payload.get("delta"))
         if event_type == "CYCLE_BRIGHTNESS":
             self.cycle_brightness()
             return True
@@ -369,6 +408,17 @@ class NavigationStateMachine:
             self.pan_active = False
             self.pan_offset_px = [0.0, 0.0]
             print("[NAV] Map RECENTERED on rider")
+
+    def adjust_brightness(self, delta: object) -> bool:
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
+            return False
+        _, current_pct = quantize_brightness_pct(self._user_brightness_pct)
+        level_index = BRIGHTNESS_LEVELS_PCT.index(current_pct)
+        next_index = max(
+            0,
+            min(len(BRIGHTNESS_LEVELS_PCT) - 1, level_index + delta),
+        )
+        return self.set_brightness_pct(BRIGHTNESS_LEVELS_PCT[next_index])
 
     def set_brightness_pct(self, raw_pct: object) -> bool:
         valid, pct = quantize_brightness_pct(raw_pct)

@@ -3,9 +3,10 @@
 import math
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 try:
+    from . import nav_core
     from .comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
@@ -14,6 +15,8 @@ try:
         BOTTOM_SHORT_MAX_MS,
         BOTTOM_SHORT_MIN_MS,
         DEFAULT_OVERLAY_TIMEOUT_MS,
+        MAP_ACTIVE_STATES,
+        MapOrientation,
         POWER_ON_HOLD_MIN_MS,
         POWER_OFF_HOLD_MIN_MS,
         TOP_SHORT_MAX_MS,
@@ -21,6 +24,7 @@ try:
         TOP_STOP_LONG_MIN_MS,
         CloseOverlayReason,
         OverlayType,
+        SettingKey,
         UiEvent,
         UiEventType,
         ZOOM_MAX_LEVEL,
@@ -29,6 +33,7 @@ try:
         route_ui_event,
     )
 except ImportError:
+    import nav_core
     from comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
@@ -37,6 +42,8 @@ except ImportError:
         BOTTOM_SHORT_MAX_MS,
         BOTTOM_SHORT_MIN_MS,
         DEFAULT_OVERLAY_TIMEOUT_MS,
+        MAP_ACTIVE_STATES,
+        MapOrientation,
         POWER_ON_HOLD_MIN_MS,
         POWER_OFF_HOLD_MIN_MS,
         TOP_SHORT_MAX_MS,
@@ -44,6 +51,7 @@ except ImportError:
         TOP_STOP_LONG_MIN_MS,
         CloseOverlayReason,
         OverlayType,
+        SettingKey,
         UiEvent,
         UiEventType,
         ZOOM_MAX_LEVEL,
@@ -65,6 +73,7 @@ class UiControlAction(str, Enum):
     UNHANDLED = "UNHANDLED"
     HANDLED = "HANDLED"
     SLIDER_DRAG = "SLIDER_DRAG"
+    MAP_DRAG = "MAP_DRAG"
 
 
 @dataclass
@@ -73,6 +82,35 @@ class _ButtonHoldState:
     stage_one_triggered: bool = False
     stage_two_triggered: bool = False
     long_action_triggered: bool = False
+
+
+@dataclass
+class _PointerGesture:
+    start_position: tuple[int, int]
+    last_pan_position: tuple[int, int]
+    started_at_ms: int
+    center_tap_candidate: bool
+    second_tap_candidate: bool
+    max_displacement_px: float = 0.0
+    pan_started: bool = False
+
+
+@dataclass(frozen=True)
+class _ZoomAnchorContext:
+    latitude: float
+    longitude: float
+    pan_offset_px: tuple[float, float]
+    pan_active: bool
+    heading_up: bool
+    active_map_angle: float
+    screen_width: int
+    update_pan: Callable[[tuple[float, float], bool], bool]
+
+
+MAP_RECENTER_TAP_BOUNDS = (134, 174, 234, 274)
+MAP_PAN_GESTURE_BOUNDS = (45, 40, 323, 390)
+POINTER_DRAG_THRESHOLD_PX = 12.0
+DOUBLE_TAP_TIMEOUT_MS = 300
 
 
 def zoom_level_to_slider_y(zoom_level: int) -> int:
@@ -135,7 +173,11 @@ class UiControls:
         self.active_overlay = OverlayType.NONE
         self._overlay_expires_at_sec: float | None = None
         self._slider_dragging = False
+        self._pointer_gesture: _PointerGesture | None = None
+        self._last_center_tap_at_ms: int | None = None
+        self._zoom_anchor_context: _ZoomAnchorContext | None = None
         self._button_holds: dict[str, _ButtonHoldState] = {}
+        self.settings_selection = SettingKey.BRIGHTNESS
 
     def _guard_event(
         self,
@@ -209,19 +251,188 @@ class UiControls:
         self.active_overlay = OverlayType.NONE
         self._overlay_expires_at_sec = None
         self._slider_dragging = False
+        self._pointer_gesture = None
+        self._last_center_tap_at_ms = None
         return True
+
+    def reset_pointer_gesture(self) -> None:
+        self._pointer_gesture = None
+        self._last_center_tap_at_ms = None
+        self._slider_dragging = False
 
     def sync_user_brightness_pct(self, brightness_pct: int) -> None:
         self.brightness_pct = self._normalize_brightness_pct(brightness_pct)
+
+    def set_zoom_anchor_context(
+        self,
+        *,
+        latitude: float,
+        longitude: float,
+        pan_offset_px: tuple[float, float],
+        pan_active: bool,
+        map_orientation: MapOrientation,
+        active_map_angle: float,
+        screen_width: int,
+        update_pan: Callable[[tuple[float, float], bool], bool],
+    ) -> None:
+        if not isinstance(map_orientation, MapOrientation):
+            raise ValueError("map_orientation must be a MapOrientation")
+        if not isinstance(pan_offset_px, (tuple, list)) or len(pan_offset_px) != 2:
+            raise ValueError("pan_offset_px must contain two values")
+        if isinstance(screen_width, bool) or not isinstance(screen_width, int) or screen_width <= 0:
+            raise ValueError("screen_width must be a positive integer")
+        if not callable(update_pan):
+            raise ValueError("update_pan must be callable")
+        values = (latitude, longitude, *pan_offset_px, active_map_angle)
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in values
+        ):
+            raise ValueError("zoom anchor coordinates must be finite numbers")
+        if not isinstance(pan_active, bool):
+            raise ValueError("pan_active must be a bool")
+        self._zoom_anchor_context = _ZoomAnchorContext(
+            latitude=float(latitude),
+            longitude=float(longitude),
+            pan_offset_px=(float(pan_offset_px[0]), float(pan_offset_px[1])),
+            pan_active=pan_active,
+            heading_up=map_orientation == MapOrientation.HEAD_UP,
+            active_map_angle=float(active_map_angle),
+            screen_width=screen_width,
+            update_pan=update_pan,
+        )
 
     def set_zoom_level(self, zoom_level: int) -> int:
         level = self._normalize_zoom_level(zoom_level)
         if self.active_overlay != OverlayType.ZOOM:
             return self.zoom_level
 
-        self.zoom_level = level
+        self._apply_zoom_level(level)
         self._refresh_overlay_timeout()
         return self.zoom_level
+
+    def adjust_zoom_level(self, delta: int) -> int:
+        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
+            raise ValueError("delta must be -1 or 1")
+        self._apply_zoom_level(self.zoom_level + delta)
+        return self.zoom_level
+
+    def _apply_zoom_level(self, zoom_level: int) -> None:
+        new_level = self._normalize_zoom_level(zoom_level)
+        if new_level == self.zoom_level:
+            return
+        context = self._zoom_anchor_context
+        if context is not None and context.pan_active:
+            old_zoom_idx = nav_core.zoom_level_to_idx(self.zoom_level)
+            new_zoom_idx = nav_core.zoom_level_to_idx(new_level)
+            look_lat, look_lon, _ = nav_core.compute_look_point_from_pan(
+                context.latitude,
+                context.longitude,
+                context.pan_offset_px,
+                old_zoom_idx,
+                context.screen_width,
+                context.heading_up,
+                context.active_map_angle,
+            )
+            pan_offset_px, pan_active = nav_core.compute_anchored_zoom_pan(
+                context.latitude,
+                context.longitude,
+                look_lat,
+                look_lon,
+                new_zoom_idx,
+                context.screen_width,
+                context.heading_up,
+                context.active_map_angle,
+            )
+            if not context.update_pan(
+                (float(pan_offset_px[0]), float(pan_offset_px[1])),
+                pan_active,
+            ):
+                raise ValueError("Unable to preserve the panned look point during zoom")
+        self.zoom_level = new_level
+
+    def select_setting(self, setting: SettingKey) -> SettingKey:
+        if not isinstance(setting, SettingKey):
+            raise ValueError("setting must be a SettingKey")
+        self.settings_selection = setting
+        return setting
+
+    def setting_adjustment_at(
+        self,
+        position: tuple[int, int],
+    ) -> tuple[SettingKey, int] | None:
+        for setting in SettingKey:
+            decrement, increment = IMOLED_disp.SETTINGS_ADJUSTMENT_BOUNDS[setting.value]
+            if self._contains(decrement, position):
+                return setting, -1
+            if self._contains(increment, position):
+                return setting, 1
+        return None
+
+    def setting_at(self, position: tuple[int, int]) -> SettingKey | None:
+        for setting in SettingKey:
+            if self._contains(IMOLED_disp.SETTINGS_ROW_BOUNDS[setting.value], position):
+                return setting
+        return None
+
+    def begin_map_drag(
+        self,
+        position: tuple[int, int],
+        current_state: str,
+        timestamp_ms: int | None = None,
+    ) -> bool:
+        event_time = self._pointer_timestamp_ms(timestamp_ms)
+        if (
+            self.active_overlay != OverlayType.NONE
+            or current_state not in MAP_ACTIVE_STATES
+            or not self._contains(MAP_PAN_GESTURE_BOUNDS, position)
+        ):
+            return False
+        is_center_tap = self._contains(MAP_RECENTER_TAP_BOUNDS, position)
+        previous_tap = self._last_center_tap_at_ms
+        second_tap_candidate = (
+            is_center_tap
+            and previous_tap is not None
+            and 0 <= event_time - previous_tap <= DOUBLE_TAP_TIMEOUT_MS
+        )
+        if is_center_tap and previous_tap is not None and not second_tap_candidate:
+            self._last_center_tap_at_ms = None
+        self._pointer_gesture = _PointerGesture(
+            start_position=position,
+            last_pan_position=position,
+            started_at_ms=event_time,
+            center_tap_candidate=is_center_tap,
+            second_tap_candidate=second_tap_candidate,
+        )
+        return True
+
+    def update_map_drag(
+        self,
+        position: tuple[int, int],
+    ) -> tuple[int, int] | None:
+        gesture = self._pointer_gesture
+        if gesture is None:
+            return None
+        displacement_x = position[0] - gesture.start_position[0]
+        displacement_y = position[1] - gesture.start_position[1]
+        gesture.max_displacement_px = max(
+            gesture.max_displacement_px,
+            math.hypot(displacement_x, displacement_y),
+        )
+        if not gesture.pan_started:
+            if gesture.max_displacement_px < POINTER_DRAG_THRESHOLD_PX:
+                return None
+            gesture.pan_started = True
+            gesture.center_tap_candidate = False
+            self._last_center_tap_at_ms = None
+            previous = gesture.start_position
+        else:
+            previous = gesture.last_pan_position
+        gesture.last_pan_position = position
+        delta = (position[0] - previous[0], position[1] - previous[1])
+        return delta if delta != (0, 0) else None
 
     def step_zoom(self, delta: int) -> int:
         if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
@@ -511,6 +722,12 @@ class UiControls:
 
     def handle_pointer_down(self, position: tuple[int, int]) -> UiControlAction:
         self._slider_dragging = False
+        self._pointer_gesture = None
+        if (
+            self.active_overlay != OverlayType.NONE
+            or not self._contains(MAP_RECENTER_TAP_BOUNDS, position)
+        ):
+            self._last_center_tap_at_ms = None
         if self._contains(IMOLED_disp.BRIGHTNESS_OVERLAY_OPEN_BOUNDS, position):
             if self.active_overlay == OverlayType.BRIGHTNESS:
                 self.close_overlay(CloseOverlayReason.USER_TAP)
@@ -553,8 +770,38 @@ class UiControls:
             return True
         return False
 
-    def handle_pointer_up(self) -> None:
+    def handle_pointer_up(self, timestamp_ms: int | None = None) -> bool:
+        event_time = self._pointer_timestamp_ms(timestamp_ms)
         self._slider_dragging = False
+        gesture = self._pointer_gesture
+        self._pointer_gesture = None
+        if gesture is None:
+            return False
+        if event_time < gesture.started_at_ms:
+            raise ValueError("timestamp_ms must be non-decreasing during a pointer gesture")
+        if (
+            not gesture.center_tap_candidate
+            or gesture.pan_started
+            or gesture.max_displacement_px >= POINTER_DRAG_THRESHOLD_PX
+        ):
+            self._last_center_tap_at_ms = None
+            return False
+        if gesture.second_tap_candidate:
+            self._last_center_tap_at_ms = None
+            return True
+        self._last_center_tap_at_ms = event_time
+        return False
+
+    def _pointer_timestamp_ms(self, timestamp_ms: int | None) -> int:
+        if timestamp_ms is None:
+            return max(0, int(round(self._sim_time_sec * 1000)))
+        if (
+            isinstance(timestamp_ms, bool)
+            or not isinstance(timestamp_ms, int)
+            or timestamp_ms < 0
+        ):
+            raise ValueError("timestamp_ms must be a non-negative integer")
+        return timestamp_ms
 
     def advance_time(self, sim_time_sec: float) -> None:
         if (

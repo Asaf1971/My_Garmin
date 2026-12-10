@@ -52,6 +52,16 @@ def valid_payload(event_type):
         comm.UiEventType.MAP_RECENTER: {"timestamp_ms": 10},
         comm.UiEventType.OPEN_SETTINGS: {"timestamp_ms": 10},
         comm.UiEventType.TOGGLE_MAP_ORIENTATION: {"timestamp_ms": 10},
+        comm.UiEventType.CLOSE_SETTINGS: {"timestamp_ms": 10},
+        comm.UiEventType.SELECT_SETTING: {"setting": comm.SettingKey.BRIGHTNESS},
+        comm.UiEventType.ADJUST_SETTING: {
+            "setting": comm.SettingKey.BRIGHTNESS,
+            "delta": 1,
+        },
+        comm.UiEventType.SET_MAP_PAN: {
+            "pan_offset_px": (12.5, -8.0),
+            "pan_active": True,
+        },
     }
     return payloads[event_type]
 
@@ -65,8 +75,8 @@ def make_event(event_type, payload=None):
 
 
 class MessageAndSnapshotProtocolTests(unittest.TestCase):
-    def test_all_fourteen_event_types_have_schema_definitions(self):
-        self.assertEqual(len(comm.UiEventType), 14)
+    def test_all_event_types_have_schema_definitions(self):
+        self.assertEqual(len(comm.UiEventType), 18)
         self.assertEqual(set(comm.UiEventType), set(comm.UI_EVENT_PAYLOAD_SCHEMAS))
         self.assertIn(comm.UiEventType.TOGGLE_MAP_ORIENTATION, comm.UI_EVENT_PAYLOAD_SCHEMAS)
 
@@ -127,6 +137,16 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                 state = "IDLE_NAV"
                 if event_type == comm.UiEventType.MAP_PAN_DELTA:
                     state = "NAV_RECORDING"
+                elif event_type == comm.UiEventType.SET_MAP_PAN:
+                    state = "RECORDING"
+                elif event_type == comm.UiEventType.OPEN_SETTINGS:
+                    state = "MAIN_MENU"
+                elif event_type in (
+                    comm.UiEventType.CLOSE_SETTINGS,
+                    comm.UiEventType.SELECT_SETTING,
+                    comm.UiEventType.ADJUST_SETTING,
+                ):
+                    state = "SETTINGS"
                 guarded = comm.guard_ui_event(make_event(event_type), current_state=state)
                 routed = comm.route_ui_event(make_event(event_type), current_state=state)
                 self.assertEqual(guarded.status, comm.GuardStatus.OK)
@@ -141,6 +161,7 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
             comm.UiEventType.BTN_TOP_LONG,
             comm.UiEventType.MAP_RECENTER,
             comm.UiEventType.OPEN_SETTINGS,
+            comm.UiEventType.CLOSE_SETTINGS,
         )
         for event_type in timestamped_event_types:
             for timestamp_ms in (0, -1):
@@ -163,12 +184,16 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
             comm.UiEventType.BTN_TOP_SHORT,
             comm.UiEventType.MAP_RECENTER,
             comm.UiEventType.OPEN_SETTINGS,
+            comm.UiEventType.CLOSE_SETTINGS,
         ):
             with self.subTest(event_type=event_type):
                 payload = valid_payload(event_type)
                 payload["timestamp_ms"] = 1
-                guarded = comm.guard_ui_event(make_event(event_type, payload))
-                routed = comm.route_ui_event(make_event(event_type, payload))
+                state = "MAIN_MENU" if event_type == comm.UiEventType.OPEN_SETTINGS else (
+                    "SETTINGS" if event_type == comm.UiEventType.CLOSE_SETTINGS else "IDLE_NAV"
+                )
+                guarded = comm.guard_ui_event(make_event(event_type, payload), current_state=state)
+                routed = comm.route_ui_event(make_event(event_type, payload), current_state=state)
                 self.assertEqual(guarded.status, comm.GuardStatus.OK)
                 self.assertEqual(routed.status, comm.RouteStatus.ROUTED)
 
@@ -318,6 +343,10 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
             (comm.UiEventType.OPEN_OVERLAY, {"overlay": comm.OverlayType.ZOOM}),
             (comm.UiEventType.MAP_PAN_DELTA, {"dx_px": 2}),
             (comm.UiEventType.MAP_PAN_DELTA, {"dx_px": "2", "dy_px": 1}),
+            (
+                comm.UiEventType.SET_MAP_PAN,
+                {"pan_offset_px": (float("nan"), 0.0), "pan_active": True},
+            ),
             (comm.UiEventType.OVERLAY_STEP_UP, {"target": comm.OverlayType.ZOOM}),
             (comm.UiEventType.BTN_TOP_LONG, {"timestamp_ms": 20}),
             (comm.UiEventType.BTN_TOP_LONG, {"timestamp_ms": 20, "hold_ms": True}),
@@ -337,6 +366,10 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                     payload = valid_payload(event_type)
                     if expected_type is int:
                         payload[key] = True
+                    elif expected_type is bool:
+                        payload[key] = 1
+                    elif expected_type is tuple:
+                        payload[key] = [1.0, 2.0]
                     else:
                         payload[key] = next(iter(expected_type)).value
                     result = comm.route_ui_event(make_event(event_type, payload))
@@ -350,18 +383,85 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
         )
 
     def test_map_pan_is_gated_by_state(self):
-        for state in ("IDLE_NAV", "NAV_RECORDING", "MAIN_MENU", "LOW_POWER"):
-            with self.subTest(state=state):
-                result = comm.route_ui_event(
-                    make_event(comm.UiEventType.MAP_PAN_DELTA),
-                    current_state=state,
+        for event_type in (
+            comm.UiEventType.MAP_PAN_DELTA,
+            comm.UiEventType.MAP_RECENTER,
+        ):
+            for state in (
+                "IDLE_NAV",
+                "RECORDING",
+                "PAUSED",
+                "NAV_RECORDING",
+                "NAV_PAUSED",
+                "MAIN_MENU",
+                "LOW_POWER",
+            ):
+                with self.subTest(event_type=event_type, state=state):
+                    result = comm.route_ui_event(
+                        make_event(event_type),
+                        current_state=state,
+                    )
+                    expected = (
+                        comm.RouteStatus.ROUTED
+                        if state in (
+                            "IDLE_NAV",
+                            "RECORDING",
+                            "PAUSED",
+                            "NAV_RECORDING",
+                            "NAV_PAUSED",
+                        )
+                        else comm.RouteStatus.IGNORED
+                    )
+                    self.assertEqual(result.status, expected)
+
+        self.assertEqual(
+            comm.route_ui_event(
+                make_event(comm.UiEventType.SET_MAP_PAN),
+                current_state="SETTINGS",
+            ).status,
+            comm.RouteStatus.ROUTED,
+        )
+        self.assertEqual(
+            comm.route_ui_event(
+                make_event(comm.UiEventType.SET_MAP_PAN),
+                current_state="POWER_OFF",
+            ).status,
+            comm.RouteStatus.IGNORED,
+        )
+
+    def test_settings_events_are_gated_to_menu_and_settings_states(self):
+        open_result = comm.route_ui_event(
+            make_event(comm.UiEventType.OPEN_SETTINGS),
+            current_state="NAV_RECORDING",
+        )
+        self.assertEqual(open_result.status, comm.RouteStatus.ROUTED)
+        self.assertEqual(
+            comm.route_ui_event(
+                make_event(comm.UiEventType.OPEN_SETTINGS),
+                current_state="POWER_OFF",
+            ).status,
+            comm.RouteStatus.IGNORED,
+        )
+        for event_type in (
+            comm.UiEventType.CLOSE_SETTINGS,
+            comm.UiEventType.SELECT_SETTING,
+            comm.UiEventType.ADJUST_SETTING,
+        ):
+            with self.subTest(event_type=event_type):
+                self.assertEqual(
+                    comm.route_ui_event(
+                        make_event(event_type),
+                        current_state="SETTINGS",
+                    ).status,
+                    comm.RouteStatus.ROUTED,
                 )
-                expected = (
-                    comm.RouteStatus.ROUTED
-                    if state in ("IDLE_NAV", "NAV_RECORDING")
-                    else comm.RouteStatus.IGNORED
+                self.assertEqual(
+                    comm.route_ui_event(
+                        make_event(event_type),
+                        current_state="NAV_RECORDING",
+                    ).status,
+                    comm.RouteStatus.IGNORED,
                 )
-                self.assertEqual(result.status, expected)
 
 
 class QueueAndIoBoundaryTests(unittest.TestCase):
@@ -616,6 +716,7 @@ class GpsStreamingAndNavigationContractTests(unittest.TestCase):
             comm.NavTickInput(dt_sec=1.0, sim_time_sec=math.inf),
             comm.NavTickInput(dt_sec=1.0, sim_time_sec=0.0, pan_offset_px=(math.nan, 0.0)),
             comm.NavTickInput(dt_sec=1.0, sim_time_sec=0.0, pan_offset_px=(0.0, -math.inf)),
+            comm.NavTickInput(dt_sec=1.0, sim_time_sec=0.0, viewport_width=0),
         )
         for tick in invalid_ticks:
             with self.subTest(tick=tick):

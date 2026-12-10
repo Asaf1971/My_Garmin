@@ -11,7 +11,7 @@ import xml.sax.saxutils as saxutils
 from geopy.distance import geodesic
 import gpxpy
 
-# --- UI -> Core Input Events & Payload Schemas (MSG-IN-01..14 / BL-06) ---
+# --- UI -> Core Input Events & Payload Schemas (MSG-IN-01..17 / BL-06) ---
 # הגדרות אלו נוגעות להודעות קלט מהתצוגה אל הליבה (UI -> Core) בלבד (כולל TOGGLE_MAP_ORIENTATION / REQ-UI-18).
 
 
@@ -25,6 +25,12 @@ class CloseOverlayReason(str, Enum):
     TIMEOUT = "TIMEOUT"
     USER_TAP = "USER_TAP"
     STATE_CHANGE = "STATE_CHANGE"
+
+
+class SettingKey(str, Enum):
+    BRIGHTNESS = "BRIGHTNESS"
+    ZOOM = "ZOOM"
+    MAP_ORIENTATION = "MAP_ORIENTATION"
 
 
 class UiEventType(str, Enum):
@@ -42,6 +48,10 @@ class UiEventType(str, Enum):
     MAP_RECENTER = "MAP_RECENTER"                       # MSG-IN-12
     OPEN_SETTINGS = "OPEN_SETTINGS"                     # MSG-IN-13
     TOGGLE_MAP_ORIENTATION = "TOGGLE_MAP_ORIENTATION"  # MSG-IN-14 (REQ-UI-18)
+    CLOSE_SETTINGS = "CLOSE_SETTINGS"                   # MSG-IN-15
+    SELECT_SETTING = "SELECT_SETTING"                   # MSG-IN-16
+    ADJUST_SETTING = "ADJUST_SETTING"                   # MSG-IN-17
+    SET_MAP_PAN = "SET_MAP_PAN"                         # MSG-IN-18
 
 
 @dataclass
@@ -99,6 +109,20 @@ UI_EVENT_PAYLOAD_SCHEMAS: dict[UiEventType, dict[str, type]] = {
     UiEventType.OPEN_SETTINGS: {
         "timestamp_ms": int,
     },
+    UiEventType.CLOSE_SETTINGS: {
+        "timestamp_ms": int,
+    },
+    UiEventType.SELECT_SETTING: {
+        "setting": SettingKey,
+    },
+    UiEventType.ADJUST_SETTING: {
+        "setting": SettingKey,
+        "delta": int,
+    },
+    UiEventType.SET_MAP_PAN: {
+        "pan_offset_px": tuple,
+        "pan_active": bool,
+    },
     UiEventType.TOGGLE_MAP_ORIENTATION: {
         "timestamp_ms": int,
     },
@@ -151,7 +175,14 @@ LONG_PRESS_EVENT_TYPES: set[UiEventType] = {
     ev for ev in UiEventType if "LONG" in ev.name
 }
 
-MAP_ACTIVE_STATES: set[str] = {"IDLE_NAV", "NAV_RECORDING", "NAV_PAUSED"}
+MAP_ACTIVE_STATES: set[str] = {
+    "IDLE_NAV",
+    "RECORDING",
+    "PAUSED",
+    "NAV_RECORDING",
+    "NAV_PAUSED",
+}
+SETTINGS_OPEN_STATES: set[str] = {"MAIN_MENU", "NAV_RECORDING"}
 
 
 def quantize_brightness_pct(raw_val: object) -> tuple[bool, int]:
@@ -222,6 +253,11 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
         payload["timeout_ms"] = DEFAULT_OVERLAY_TIMEOUT_MS
     if event.event_type in (UiEventType.OVERLAY_STEP_UP, UiEventType.OVERLAY_STEP_DOWN) and payload.get("step") is None:
         payload["step"] = DEFAULT_OVERLAY_STEP
+    if event.event_type == UiEventType.ADJUST_SETTING and payload.get("delta") not in (-1, 1):
+        return GuardResult(
+            GuardStatus.INVALID_PAYLOAD,
+            reason="Invalid setting adjustment delta",
+        )
 
     if event.event_type in LONG_PRESS_EVENT_TYPES:
         hold_ms = payload.get("hold_ms")
@@ -251,8 +287,52 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
             return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid zoom")
         payload["zoom"] = z
 
-    if "PAN" in event.event_type.name and current_state not in MAP_ACTIVE_STATES:
-        return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Map pan ignored in state {current_state}")
+    if event.event_type == UiEventType.SET_MAP_PAN:
+        pan = payload["pan_offset_px"]
+        if (
+            len(pan) != 2
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                for value in pan
+            )
+        ):
+            return GuardResult(
+                GuardStatus.INVALID_PAYLOAD,
+                reason="Invalid pan_offset_px",
+            )
+        payload["pan_offset_px"] = (float(pan[0]), float(pan[1]))
+
+    if event.event_type == UiEventType.SET_MAP_PAN:
+        if current_state not in MAP_ACTIVE_STATES and current_state != "SETTINGS":
+            return GuardResult(
+                GuardStatus.IGNORED_IN_STATE,
+                reason="Pan offset updates require navigation or settings",
+            )
+    elif event.event_type in (
+        UiEventType.MAP_PAN_DELTA,
+        UiEventType.MAP_RECENTER,
+    ):
+        if current_state not in MAP_ACTIVE_STATES:
+            return GuardResult(
+                GuardStatus.IGNORED_IN_STATE,
+                reason=f"Map control ignored in state {current_state}",
+            )
+    if event.event_type == UiEventType.OPEN_SETTINGS and current_state not in SETTINGS_OPEN_STATES:
+        return GuardResult(
+            GuardStatus.IGNORED_IN_STATE,
+            reason=f"Settings cannot be opened in state {current_state}",
+        )
+    if event.event_type in (
+        UiEventType.CLOSE_SETTINGS,
+        UiEventType.SELECT_SETTING,
+        UiEventType.ADJUST_SETTING,
+    ) and current_state != "SETTINGS":
+        return GuardResult(
+            GuardStatus.IGNORED_IN_STATE,
+            reason=f"Settings control ignored in state {current_state}",
+        )
 
     normalized_event = UiEvent(
         event_type=event.event_type,
@@ -299,6 +379,13 @@ UI_TO_CORE_COMMAND_MAP: dict[str, str] = {
     "TRANSITION": "TRANSITION",
     "RECOVER": "RECOVER",
     "ERROR": "ERROR",
+    "MAP_PAN_DELTA": "PAN",
+    "MAP_RECENTER": "RECENTER",
+    "OPEN_SETTINGS": "OPEN_SETTINGS",
+    "CLOSE_SETTINGS": "CLOSE_SETTINGS",
+    "SELECT_SETTING": "SELECT_SETTING",
+    "ADJUST_SETTING": "ADJUST_SETTING",
+    "SET_MAP_PAN": "SET_MAP_PAN",
 }
 
 
@@ -433,6 +520,8 @@ class NavTickInput:
     map_orientation: MapOrientation = MapOrientation.HEAD_UP
     zoom_level: int = 14
     pan_offset_px: tuple[float, float] = (0.0, 0.0)
+    pan_active: bool = False
+    viewport_width: int = 368
 
 
 @dataclass(frozen=True)
@@ -478,6 +567,15 @@ def validate_nav_tick_input(tick_input: object) -> TickInputValidationResult:
         or any(isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(float(c)) for c in pan)
     ):
         return TickInputValidationResult(False, reason=f"Invalid pan_offset_px: {pan!r}")
+    if not isinstance(tick_input.pan_active, bool):
+        return TickInputValidationResult(False, reason="Invalid pan_active")
+    viewport_width = tick_input.viewport_width
+    if (
+        isinstance(viewport_width, bool)
+        or not isinstance(viewport_width, int)
+        or viewport_width <= 0
+    ):
+        return TickInputValidationResult(False, reason="Invalid viewport_width")
 
     accepted_samples: list[GpsSample] = []
     rejected = 0
@@ -495,6 +593,8 @@ def validate_nav_tick_input(tick_input: object) -> TickInputValidationResult:
         map_orientation=orient,
         zoom_level=zoom_clamped,
         pan_offset_px=(float(pan[0]), float(pan[1])),
+        pan_active=tick_input.pan_active,
+        viewport_width=viewport_width,
     )
     return TickInputValidationResult(True, tick_input=normalized, rejected_samples=rejected)
 
@@ -615,6 +715,34 @@ class RenderSnapshot:
     zoom: int = 14
     active_overlay: OverlayType = OverlayType.NONE
     pan_active: bool = False
+    pan_offset_px: tuple[float, float] = (0.0, 0.0)
+    settings_selection: SettingKey = SettingKey.BRIGHTNESS
+
+
+def _validated_pan_offset(pan_offset_px: object) -> tuple[float, float]:
+    if (
+        not isinstance(pan_offset_px, (tuple, list))
+        or len(pan_offset_px) != 2
+        or any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            for value in pan_offset_px
+        )
+    ):
+        raise ValueError(f"Invalid pan_offset_px: {pan_offset_px!r}")
+    return float(pan_offset_px[0]), float(pan_offset_px[1])
+
+
+def _validated_setting_key(setting: object) -> SettingKey:
+    if isinstance(setting, SettingKey):
+        return setting
+    if isinstance(setting, str):
+        try:
+            return SettingKey(setting)
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid settings selection: {setting!r}")
 
 
 def build_render_snapshot(
@@ -629,12 +757,15 @@ def build_render_snapshot(
     zoom: int = 14,
     active_overlay: OverlayType = OverlayType.NONE,
     pan_active: bool = False,
+    pan_offset_px: tuple[float, float] = (0.0, 0.0),
+    settings_selection: SettingKey = SettingKey.BRIGHTNESS,
     fallback_snapshot: RenderSnapshot | None = None,
 ) -> RenderSnapshot:
     """מרכיב RenderSnapshot קשיח מ-NavSolution ומצב המערכת, עם fallback בטוח בעת שגיאת פלט."""
     if solution is None:
         if fallback_snapshot is not None:
             return fallback_snapshot
+        clean_pan_offset = _validated_pan_offset(pan_offset_px)
         return RenderSnapshot(
             state=str(state),
             batt_pct=max(0, min(100, int(round(float(batt_pct))))),
@@ -646,6 +777,8 @@ def build_render_snapshot(
             zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
             active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
             pan_active=bool(pan_active),
+            pan_offset_px=clean_pan_offset,
+            settings_selection=_validated_setting_key(settings_selection),
         )
 
     ok, clean, _ = validate_nav_solution(solution)
@@ -660,6 +793,7 @@ def build_render_snapshot(
         else str(map_orientation)
     )
     batt_int = max(0, min(100, int(round(float(batt_pct))))) if math.isfinite(float(batt_pct)) else 0
+    clean_pan_offset = _validated_pan_offset(pan_offset_px)
 
     return RenderSnapshot(
         state=str(state),
@@ -680,6 +814,8 @@ def build_render_snapshot(
         zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
         active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
         pan_active=bool(pan_active),
+        pan_offset_px=clean_pan_offset,
+        settings_selection=_validated_setting_key(settings_selection),
     )
 
 
