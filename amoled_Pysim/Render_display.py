@@ -7,10 +7,25 @@ from typing import Callable, Iterable, Literal
 
 try:
     from . import nav_core
-    from .comm_and_io import MapOrientation, RenderSnapshot
+    from .comm_and_io import (
+        MapOrientation,
+        RenderSnapshot,
+        ZOOM_MAX_LEVEL,
+        ZOOM_MIN_LEVEL,
+    )
+    from .ui_controls import (
+        brightness_pct_to_slider_y,
+        zoom_level_to_slider_y,
+    )
 except ImportError:
     import nav_core
-    from comm_and_io import MapOrientation, RenderSnapshot
+    from comm_and_io import (
+        MapOrientation,
+        RenderSnapshot,
+        ZOOM_MAX_LEVEL,
+        ZOOM_MIN_LEVEL,
+    )
+    from ui_controls import brightness_pct_to_slider_y, zoom_level_to_slider_y
 
 from display import IMOLED_disp
 
@@ -133,7 +148,7 @@ class DisplayRenderer:
         active_tiles: Iterable[tuple[int, int, int]] = (),
     ) -> DisplayFrame:
         center = (self.width / 2.0, self.height / 2.0)
-        zoom_idx = max(0, min(len(nav_core.ZOOM_LEVELS_M) - 1, snapshot.zoom - 11))
+        zoom_idx = nav_core.zoom_level_to_idx(snapshot.zoom)
         pixels_per_meter = self.width / nav_core.ZOOM_LEVELS_M[zoom_idx]
         heading_up = snapshot.map_orientation == MapOrientation.HEAD_UP.value
         rotation = snapshot.heading_deg if heading_up else 0.0
@@ -345,7 +360,7 @@ class DisplayRenderer:
 
     @staticmethod
     def _draw_amoled_hud(pygame_module, surface, frame: DisplayFrame) -> None:
-        from PIL import Image
+        from PIL import Image, ImageEnhance
 
         map_image = Image.frombytes(
             "RGB",
@@ -365,10 +380,28 @@ class DisplayRenderer:
             charging=snapshot.charger_connected,
             map_orientation=snapshot.map_orientation,
             rec_state=snapshot.rec_state,
+            brightness_pct=snapshot.brightness_pct,
+            brightness_slider_y=brightness_pct_to_slider_y(
+                snapshot.brightness_pct
+            ),
+            zoom_level=snapshot.zoom,
+            active_overlay=getattr(
+                snapshot.active_overlay,
+                "value",
+                snapshot.active_overlay,
+            ),
+            zoom_slider_y=zoom_level_to_slider_y(snapshot.zoom),
+            zoom_min_level=ZOOM_MIN_LEVEL,
+            zoom_max_level=ZOOM_MAX_LEVEL,
             distance_km=snapshot.distance_km,
             speed_kmh=snapshot.speed_kmh,
             elev_gain_m=int(round(snapshot.elev_gain_m)),
         )
+        brightness = max(0, min(100, snapshot.brightness_pct))
+        if brightness < 100:
+            hud_image = ImageEnhance.Brightness(hud_image).enhance(
+                brightness / 100.0
+            )
         if hud_image.size != surface.get_size():
             hud_image = hud_image.resize(surface.get_size(), Image.Resampling.LANCZOS)
         hud_surface = pygame_module.image.fromstring(

@@ -16,6 +16,7 @@ for candidate in (PROJECT_ROOT / "amoled_Pysim", PROJECT_ROOT):
 import nav_core
 from state_machine import SystemState, NavSubState, PowerLevel, NavigationStateMachine
 from comm_and_io import (
+    SAFE_MODE_BRIGHTNESS_PCT,
     DeterministicCommandQueue,
     GpxRecorder,
     load_track_points,
@@ -282,7 +283,7 @@ def test_tc09_firmware_update_access_guards():
 
 
 # ---------------------------------------------------------------------------
-# TC-10A: בהירות ידנית ב-LOW_POWER עם דגל כיוון (20 -> 40 -> 70 -> 100 -> 70 -> 40 -> 20)
+# TC-10A: בהירות ידנית ב-LOW_POWER עם דגל כיוון לפי רמות ה-UI
 # ---------------------------------------------------------------------------
 def test_tc10a_low_power_manual_brightness_and_direction_vector():
     fsm = _make_fsm_ready()
@@ -296,7 +297,7 @@ def test_tc10a_low_power_manual_brightness_and_direction_vector():
     assert fsm.brightness_pct == 20
 
     # לחיצות עוקבות: עלייה הדרגתית לקצה העליון ואז ירידה הדרגתית ללא קפיצה מ-100 ל-20
-    expected_steps = [40, 70, 100, 70, 40, 20, 40]
+    expected_steps = [80, 60, 40, 20, 5, 20, 40]
     for expected in expected_steps:
         fsm.handle_event("CYCLE_BRIGHTNESS", {})
         assert fsm.brightness_pct == expected
@@ -319,7 +320,7 @@ def test_tc10b_battery_rc_model_and_safe_to_low_to_normal_hysteresis():
     fsm = _make_fsm_ready()
     fsm.handle_event("TRANSITION", {"target_state": SystemState.NAV_RECORDING, "reason": "Start"})
 
-    # 1. ירידה מתחת לסף קריטי ללא מטען -> כניסה ל-SAFE_MODE (בהירות 0%)
+    # 1. ירידה מתחת לסף קריטי ללא מטען -> כניסה ל-SAFE_MODE (בהירות מינימלית)
     crit_v = fsm.SAFE_MODE_ENTER_VOLT - 0.2
     fsm.update_battery_logic(
         battery_pct=voltage_to_battery_pct(crit_v),
@@ -327,7 +328,7 @@ def test_tc10b_battery_rc_model_and_safe_to_low_to_normal_hysteresis():
         charger_connected=False,
     )
     assert fsm.power_level == PowerLevel.SAFE_MODE
-    assert fsm.brightness_pct == 0
+    assert fsm.brightness_pct == SAFE_MODE_BRIGHTNESS_PCT
 
     # 2. חיבור מטען כשהאחוז עדיין מתחת לסף היציאה של LOW_POWER (נניח 22% < LOW_POWER_EXIT_PCT)
     # חובה לצאת ל-LOW_POWER (ולא לקפוץ ישר ל-NORMAL)

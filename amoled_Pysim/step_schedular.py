@@ -12,12 +12,14 @@ try:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
+        OverlayType,
         RenderSnapshot,
         capture_solution_snapshot,
         load_track_points,
         point_dict_to_gps_sample,
     )
     from .state_machine import NavigationStateMachine, NavSubState, SystemState
+    from .ui_controls import UiControlAction, UiControls
 except ImportError:
     import nav_core
     from Render_display import DisplayFrame, DisplayRenderer
@@ -25,12 +27,14 @@ except ImportError:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
+        OverlayType,
         RenderSnapshot,
         capture_solution_snapshot,
         load_track_points,
         point_dict_to_gps_sample,
     )
     from state_machine import NavigationStateMachine, NavSubState, SystemState
+    from ui_controls import UiControlAction, UiControls
 
 
 FALLBACK_ROUTE_POINTS = (
@@ -77,9 +81,12 @@ class StepScheduler:
         self.state_machine = state_machine or NavigationStateMachine(
             boot_duration_sec=boot_duration_sec,
         )
-        self.zoom_level = int(zoom_level)
         self.map_orientation = MapOrientation.HEAD_UP
         self.sim_time_sec = 0.0
+        self.ui_controls = UiControls(
+            zoom_level,
+            brightness_pct=self.state_machine.user_brightness_pct,
+        )
         self.route_index = -1
         self.solution_guard = NavSolutionGuard()
         self._fallback_snapshot: RenderSnapshot | None = None
@@ -99,6 +106,57 @@ class StepScheduler:
 
     def handle_display_click(self, position: tuple[int, int]) -> bool:
         return self.renderer.handle_click(position)
+
+    def step_active_overlay(self, delta: int) -> int | None:
+        brightness_overlay_open = self.ui_controls.active_overlay == OverlayType.BRIGHTNESS
+        previous_brightness = self.ui_controls.brightness_pct
+        result = self.ui_controls.step_active_overlay(delta)
+        self._commit_ui_brightness(
+            previous_brightness,
+            force=brightness_overlay_open,
+        )
+        return result
+
+    def handle_ui_pointer_down(
+        self,
+        position: tuple[int, int],
+    ) -> UiControlAction:
+        previous_brightness = self.ui_controls.brightness_pct
+        action = self.ui_controls.handle_pointer_down(position)
+        self._commit_ui_brightness(
+            previous_brightness,
+            force=action == UiControlAction.SLIDER_DRAG
+            and self.ui_controls.active_overlay == OverlayType.BRIGHTNESS,
+        )
+        return action
+
+    def handle_ui_pointer_move(self, position: tuple[int, int]) -> bool:
+        previous_brightness = self.ui_controls.brightness_pct
+        handled = self.ui_controls.handle_pointer_move(position)
+        self._commit_ui_brightness(
+            previous_brightness,
+            force=handled
+            and self.ui_controls.active_overlay == OverlayType.BRIGHTNESS,
+        )
+        return handled
+
+    def _commit_ui_brightness(
+        self,
+        previous_brightness: int,
+        *,
+        force: bool = False,
+    ) -> None:
+        brightness_pct = self.ui_controls.brightness_pct
+        if brightness_pct == previous_brightness and not force:
+            return
+        if not self.state_machine.handle_event(
+            "SET_BRIGHTNESS_PCT",
+            {"pct": brightness_pct},
+        ):
+            raise ValueError(f"Unable to apply brightness setting: {brightness_pct}")
+        self.ui_controls.sync_user_brightness_pct(
+            self.state_machine.user_brightness_pct
+        )
 
     def _advance_system_state(self, dt_sec: float) -> None:
         if self.state_machine.state == SystemState.POWER_ON:
@@ -149,6 +207,7 @@ class StepScheduler:
         ):
             raise ValueError("sim_time_sec must be finite and non-decreasing")
         self.sim_time_sec = next_sim_time
+        self.ui_controls.advance_time(self.sim_time_sec)
 
         if toggle_orientation:
             self.toggle_map_orientation()
@@ -156,6 +215,9 @@ class StepScheduler:
             self.set_map_orientation(map_orientation)
 
         self._advance_system_state(dt_sec)
+        self.ui_controls.sync_user_brightness_pct(
+            self.state_machine.user_brightness_pct
+        )
         sample = self._next_route_sample(self.sim_time_sec)
         if cycle_recording:
             self.state_machine.handle_event(
@@ -167,7 +229,7 @@ class StepScheduler:
             sim_time_sec=self.sim_time_sec,
             gps_samples=(sample,),
             map_orientation=self.map_orientation,
-            zoom_level=self.zoom_level,
+            zoom_level=self.ui_controls.zoom_level,
             pan_offset_px=tuple(self.state_machine.pan_offset_px),
         )
         solution = self.navigation_engine.step(tick)
@@ -183,7 +245,8 @@ class StepScheduler:
             map_orientation=self.map_orientation,
             rec_state=self.state_machine.nav_substate.value,
             brightness_pct=self.state_machine.brightness_pct,
-            zoom=self.zoom_level,
+            zoom=self.ui_controls.zoom_level,
+            active_overlay=self.ui_controls.active_overlay,
             pan_active=self.state_machine.pan_active,
         )
         self._fallback_snapshot = snapshot

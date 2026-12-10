@@ -6,7 +6,7 @@ import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
 
 SCREEN_W = 368
 SCREEN_H = 448
@@ -14,6 +14,12 @@ TOP_BAR_END_Y = 36
 BOTTOM_BAR_START_Y = 408
 ORIENTATION_CONTROL_BOUNDS = (196, 4, 234, 32)
 REC_STATUS_BOUNDS = (248, 2, 304, 34)
+BRIGHTNESS_OVERLAY_OPEN_BOUNDS = (0, 0, 48, 48)
+BRIGHTNESS_SLIDER_BOUNDS = (8, 70, 56, 340)
+BRIGHTNESS_SLIDER_TRACK_BOUNDS = (42, 106, 42, 314)
+ZOOM_OVERLAY_OPEN_BOUNDS = (320, 0, 368, 48)
+ZOOM_SLIDER_BOUNDS = (312, 70, 360, 340)
+ZOOM_SLIDER_TRACK_BOUNDS = (326, 106, 326, 314)
 MAP_VIEWPORT_BOUNDS = (0, TOP_BAR_END_Y + 1, SCREEN_W, BOTTOM_BAR_START_Y)
 
 # פלטת 3 צבעים עקבית לשורת המידע התחתונה (על רקע שחור מלא #000000)
@@ -103,6 +109,97 @@ def draw_map_orientation_icon(
         draw.polygon([(cx, tip_y), (cx - 6, head_base_y), (cx + 6, head_base_y)], fill=color)
 
 
+def draw_zoom_overlay(
+    draw: ImageDraw.ImageDraw,
+    zoom_level: int,
+    slider_y: int,
+    min_level: int,
+    max_level: int,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+) -> None:
+    x0, y0, x1, y1 = ZOOM_SLIDER_BOUNDS
+    track_x, track_y0, _, track_y1 = ZOOM_SLIDER_TRACK_BOUNDS
+    level = max(min_level, min(max_level, int(zoom_level)))
+    knob_y = max(track_y0, min(track_y1, slider_y))
+
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=7,
+        fill=(7, 15, 27, 245),
+        outline=(71, 85, 105, 255),
+        width=1,
+    )
+    draw.text((318, 78), f"Z{level}", fill=(226, 232, 240, 255), font=font)
+    draw.line(
+        [(track_x, track_y0), (track_x, track_y1)],
+        fill=(71, 85, 105, 255),
+        width=4,
+    )
+    draw.line(
+        [(track_x, knob_y), (track_x, track_y1)],
+        fill=(34, 211, 238, 255),
+        width=4,
+    )
+    draw.ellipse(
+        [(track_x - 6, knob_y - 6), (track_x + 6, knob_y + 6)],
+        fill=(34, 211, 238, 255),
+        outline=(255, 255, 255, 255),
+        width=1,
+    )
+    draw.text(
+        (338, track_y0 - 5),
+        str(max_level),
+        fill=(163, 177, 198, 255),
+        font=font,
+    )
+    draw.text(
+        (338, track_y1 - 5),
+        str(min_level),
+        fill=(163, 177, 198, 255),
+        font=font,
+    )
+
+
+def draw_brightness_overlay(
+    draw: ImageDraw.ImageDraw,
+    brightness_pct: int,
+    slider_y: int,
+    font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
+) -> None:
+    x0, y0, x1, y1 = BRIGHTNESS_SLIDER_BOUNDS
+    track_x, track_y0, _, track_y1 = BRIGHTNESS_SLIDER_TRACK_BOUNDS
+    pct = max(0, min(100, int(brightness_pct)))
+    knob_y = max(track_y0, min(track_y1, slider_y))
+    accent = (251, 191, 36, 255)
+
+    draw.rounded_rectangle(
+        [(x0, y0), (x1, y1)],
+        radius=7,
+        fill=(7, 15, 27, 245),
+        outline=(71, 85, 105, 255),
+        width=1,
+    )
+    draw.text((11, 78), f"{pct}%", fill=(226, 232, 240, 255), font=font)
+    draw.line(
+        [(track_x, track_y0), (track_x, track_y1)],
+        fill=(71, 85, 105, 255),
+        width=4,
+    )
+    draw.line(
+        [(track_x, knob_y), (track_x, track_y1)],
+        fill=accent,
+        width=4,
+    )
+    draw.ellipse(
+        [(track_x - 6, knob_y - 6), (track_x + 6, knob_y + 6)],
+        fill=accent,
+        outline=(255, 255, 255, 255),
+        width=1,
+    )
+    draw.text((11, track_y0 - 5), "100", fill=(163, 177, 198, 255), font=font)
+    draw.text((18, track_y1 - 5), "0", fill=(163, 177, 198, 255), font=font)
+
+
 def render_amoled_hud(
     map_img: Image.Image,
     gps_status: str = "GREEN_FIX",         # "GREEN_FIX" | "YELLOW_IMU" | "RED_NO_FIX"
@@ -114,6 +211,13 @@ def render_amoled_hud(
     speed_kmh: float = 24.6,
     elev_gain_m: int = 340,
     draw_center_box: bool = False,
+    brightness_pct: int = 80,
+    brightness_slider_y: int | None = None,
+    zoom_level: int = 14,
+    active_overlay: str = "NONE",
+    zoom_slider_y: int | None = None,
+    zoom_min_level: int | None = None,
+    zoom_max_level: int | None = None,
 ) -> Image.Image:
     from PIL import Image, ImageDraw, ImageOps
 
@@ -194,6 +298,31 @@ def render_amoled_hud(
         text_x = (x0 + x1 - text_width) // 2 - text_bounds[0]
         text_y = (y0 + y1 - text_height) // 2 - text_bounds[1]
         draw.text((text_x, text_y), rec_label, fill=rec_col, font=f_top_sm)
+
+    if active_overlay == "BRIGHTNESS":
+        if brightness_slider_y is None:
+            raise ValueError("brightness slider position is required when active")
+        draw_brightness_overlay(
+            draw,
+            brightness_pct,
+            brightness_slider_y,
+            _load_scaled_font(9, bold=True),
+        )
+    elif active_overlay == "ZOOM":
+        if (
+            zoom_slider_y is None
+            or zoom_min_level is None
+            or zoom_max_level is None
+        ):
+            raise ValueError("zoom slider position and limits are required when active")
+        draw_zoom_overlay(
+            draw,
+            zoom_level,
+            zoom_slider_y,
+            zoom_min_level,
+            zoom_max_level,
+            _load_scaled_font(9, bold=True),
+        )
 
     # 2. שורה תחתונה קבועה (y: 408..448) - שחור מלא (#000000) + אייקון גלגל שיניים + 3 צבעים
     bot_y = BOTTOM_BAR_START_Y

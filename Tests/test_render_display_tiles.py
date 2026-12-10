@@ -1,5 +1,6 @@
 """OSM tile loading and map-layer orientation tests without a pygame dependency."""
 
+import math
 import tempfile
 import sys
 import unittest
@@ -181,6 +182,76 @@ class DisplayRendererTileTests(unittest.TestCase):
         )
         renderer._draw_osm_map(pygame_module, target, north_up)
         pygame_module.transform.rotate.assert_not_called()
+
+    def test_zoom_updates_map_tile_zoom_route_scale_and_rider_anchor(self):
+        renderer = DisplayRenderer()
+        route_points = (
+            {"lat": 47.0, "lon": 8.0},
+            {"lat": 47.0001, "lon": 8.0001},
+        )
+        zoom_14 = renderer.render(
+            RenderSnapshot(
+                lat=47.0,
+                lon=8.0,
+                zoom=14,
+                map_orientation=MapOrientation.NORTH_UP.value,
+            ),
+            route_points=route_points,
+            active_tiles=((nav_core.zoom_level_to_idx(14), 1, 2),),
+        )
+        zoom_15 = renderer.render(
+            RenderSnapshot(
+                lat=47.0,
+                lon=8.0,
+                zoom=15,
+                map_orientation=MapOrientation.NORTH_UP.value,
+            ),
+            route_points=route_points,
+            active_tiles=((nav_core.zoom_level_to_idx(15), 3, 4),),
+        )
+
+        self.assertEqual(zoom_14.rider_position, zoom_15.rider_position)
+        self.assertEqual(zoom_14.rider_position, (184.0, 224.0))
+        self.assertEqual(zoom_14.route_points[0], zoom_14.rider_position)
+        self.assertEqual(zoom_15.route_points[0], zoom_15.rider_position)
+        self.assertEqual(zoom_14.active_tiles[0][0], nav_core.zoom_level_to_idx(14))
+        self.assertEqual(zoom_15.active_tiles[0][0], nav_core.zoom_level_to_idx(15))
+        distance_14 = math.dist(zoom_14.rider_position, zoom_14.route_points[1])
+        distance_15 = math.dist(zoom_15.rider_position, zoom_15.route_points[1])
+        self.assertGreater(distance_15, distance_14)
+
+        def draw_center_tile(frame):
+            zoom_idx = nav_core.zoom_level_to_idx(frame.snapshot.zoom)
+            osm_zoom = nav_core.SIM_TO_OSM_ZOOM[zoom_idx]
+            tile_x, tile_y, _, _ = nav_core.resolve_center_tile_and_anchor(
+                frame.snapshot.lat,
+                frame.snapshot.lon,
+                osm_zoom,
+            )
+            renderer._load_osm_tile = Mock(
+                side_effect=lambda pygame_module, z, x, y: (
+                    object()
+                    if pygame_module is not None
+                    and (z, x, y) == (osm_zoom, tile_x, tile_y)
+                    else None
+                )
+            )
+            pygame_module = fake_pygame()
+            renderer._draw_osm_map(
+                pygame_module,
+                FakeSurface((368, 448)),
+                frame,
+            )
+            self.assertEqual(
+                {call.args[1] for call in renderer._load_osm_tile.call_args_list},
+                {osm_zoom},
+            )
+            self.assertEqual(pygame_module.transform.smoothscale.call_count, 1)
+            return pygame_module.transform.smoothscale.call_args.args[1]
+
+        scaled_size_14 = draw_center_tile(zoom_14)
+        scaled_size_15 = draw_center_tile(zoom_15)
+        self.assertNotEqual(scaled_size_14, scaled_size_15)
 
     def test_smoothscale_value_error_falls_back_to_scale(self):
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,5 +1,20 @@
 from enum import Enum
 
+try:
+    from .comm_and_io import (
+        BRIGHTNESS_LEVELS_PCT,
+        LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
+        quantize_brightness_pct,
+    )
+except ImportError:
+    from comm_and_io import (
+        BRIGHTNESS_LEVELS_PCT,
+        LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
+        quantize_brightness_pct,
+    )
+
 
 class SystemState(Enum):
     POWER_ON = "POWER_ON"
@@ -30,7 +45,8 @@ class NavigationStateMachine:
 
     LOW_POWER_ENTER_PCT: float = 20.0
     LOW_POWER_EXIT_PCT: float = 35.0
-    LOW_POWER_MIN_BRIGHTNESS_PCT: int = 20
+    LOW_POWER_MIN_BRIGHTNESS_PCT: int = COMM_LOW_POWER_BRIGHTNESS_PCT
+    SAFE_MODE_BRIGHTNESS_PCT: int = COMM_SAFE_MODE_BRIGHTNESS_PCT
     SAFE_MODE_ENTER_VOLT: float = 2.4
     POWER_OFF_HOLD_MIN_MS: int = 3000
 
@@ -63,6 +79,10 @@ class NavigationStateMachine:
     @property
     def recorded_points_count(self) -> int:
         return len(self.recorded_points)
+
+    @property
+    def user_brightness_pct(self) -> int:
+        return self._user_brightness_pct
 
     def _on_enter_state(self, new_state: SystemState, from_state):
         if new_state == SystemState.POWER_ON:
@@ -256,6 +276,8 @@ class NavigationStateMachine:
         if event_type == "CYCLE_BRIGHTNESS":
             self.cycle_brightness()
             return True
+        if event_type == "SET_BRIGHTNESS_PCT":
+            return self.set_brightness_pct(payload.get("pct"))
         if event_type == "ERROR":
             self.trigger_error(str(payload.get("message", "Critical Fault")))
             return True
@@ -318,29 +340,31 @@ class NavigationStateMachine:
             self.pan_offset_px = [0.0, 0.0]
             print("[NAV] Map RECENTERED on rider")
 
-    def cycle_brightness(self):
-        levels = [20, 40, 70, 100]
-        if self.brightness_pct not in levels:
-            next_pct = levels[0]
-            self._brightness_step_dir = 1
-        else:
-            idx = levels.index(self.brightness_pct)
-            if idx >= len(levels) - 1:
-                self._brightness_step_dir = -1
-            elif idx <= 0:
-                self._brightness_step_dir = 1
-            next_pct = levels[idx + self._brightness_step_dir]
+    def set_brightness_pct(self, raw_pct: object) -> bool:
+        valid, pct = quantize_brightness_pct(raw_pct)
+        if not valid:
+            return False
 
-        self._user_brightness_pct = next_pct
-
+        self._user_brightness_pct = pct
         if self.power_level == PowerLevel.SAFE_MODE:
-            self.brightness_pct = 0
+            self.brightness_pct = self.SAFE_MODE_BRIGHTNESS_PCT
         elif self.power_level == PowerLevel.LOW_POWER:
-            self.brightness_pct = next_pct
+            self.brightness_pct = pct
             self._manual_brightness_in_low_power = True
             self._auto_low_power_active = False
         else:
-            self.brightness_pct = next_pct
+            self.brightness_pct = pct
+        return True
+
+    def cycle_brightness(self):
+        _, current_pct = quantize_brightness_pct(self._user_brightness_pct)
+        level_index = BRIGHTNESS_LEVELS_PCT.index(current_pct)
+        if level_index >= len(BRIGHTNESS_LEVELS_PCT) - 1:
+            self._brightness_step_dir = -1
+        elif level_index <= 0:
+            self._brightness_step_dir = 1
+        next_pct = BRIGHTNESS_LEVELS_PCT[level_index + self._brightness_step_dir]
+        self.set_brightness_pct(next_pct)
 
         print(
             f"[DISPLAY] Brightness set to {self.brightness_pct}% "
@@ -375,7 +399,7 @@ class NavigationStateMachine:
                     self._user_brightness_pct = self.brightness_pct
                 self.power_level = PowerLevel.SAFE_MODE
                 print(f"[PWR] -> SAFE_MODE (V={voltage_v:.2f}V < {self.SAFE_MODE_ENTER_VOLT:.1f}V)")
-            self.brightness_pct = 0
+            self.brightness_pct = self.SAFE_MODE_BRIGHTNESS_PCT
             return {
                 "power_changed": self.power_level != prev_level,
                 "brightness_changed": self.brightness_pct != prev_brightness,
@@ -397,7 +421,6 @@ class NavigationStateMachine:
                 self._manual_brightness_in_low_power = False
                 self._brightness_step_dir = 1
                 self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
-                self._user_brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
                 print(f"[PWR] Exit SAFE_MODE -> LOW_POWER (V={voltage_v:.2f}V, pct={pct:.1f}%, CHG={has_charger})")
             return {
                 "power_changed": self.power_level != prev_level,
@@ -408,7 +431,7 @@ class NavigationStateMachine:
 
         # 2. ניהול LOW_POWER (< 20% ללא מטען; יציאה בחיבור מטען ו-pct >= LOW_POWER_EXIT_PCT)
         if self.power_level == PowerLevel.LOW_POWER:
-            if has_charger and (self._auto_low_power_active and pct >= self.LOW_POWER_EXIT_PCT):
+            if has_charger and pct >= self.LOW_POWER_EXIT_PCT:
                 self.power_level = PowerLevel.NORMAL
                 self._auto_low_power_active = False
                 self._manual_brightness_in_low_power = False
@@ -425,7 +448,6 @@ class NavigationStateMachine:
               self._auto_low_power_active = True
               self._manual_brightness_in_low_power = False
               self.brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
-              self._user_brightness_pct = self.LOW_POWER_MIN_BRIGHTNESS_PCT
               print(f"[PWR] NORMAL -> LOW_POWER (pct={pct:.1f}% < {self.LOW_POWER_ENTER_PCT:.0f}%)")
 
         return {
