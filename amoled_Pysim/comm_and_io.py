@@ -117,7 +117,15 @@ ZOOM_MIN_LEVEL: int = 11
 ZOOM_MAX_LEVEL: int = 16
 
 LONG_PRESS_MIN_MS: int = 1000
-POWER_OFF_HOLD_MIN_MS: int = 3000
+BOTTOM_LONG_PRESS_MIN_MS: int = 1500
+POWER_OFF_HOLD_MIN_MS: int = 4000
+POWER_ON_HOLD_MIN_MS: int = POWER_OFF_HOLD_MIN_MS
+TOP_SHORT_MIN_MS: int = 50
+TOP_SHORT_MAX_MS: int = 499
+TOP_STOP_LONG_MIN_MS: int = 1000
+TOP_STOP_LONG_MAX_MS: int = 2999
+BOTTOM_SHORT_MIN_MS: int = 50
+BOTTOM_SHORT_MAX_MS: int = BOTTOM_LONG_PRESS_MIN_MS - 1
 DEFAULT_OVERLAY_TIMEOUT_MS: int = 3000
 DEFAULT_OVERLAY_STEP: int = 1
 
@@ -219,8 +227,16 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
         hold_ms = payload.get("hold_ms")
         if isinstance(hold_ms, bool) or not isinstance(hold_ms, int):
             return GuardResult(GuardStatus.INVALID_PAYLOAD, reason="Invalid hold_ms for long press")
-        if hold_ms < LONG_PRESS_MIN_MS:
-            return GuardResult(GuardStatus.IGNORED_IN_STATE, reason=f"Hold duration {hold_ms}ms < {LONG_PRESS_MIN_MS}ms")
+        minimum_hold_ms = (
+            BOTTOM_LONG_PRESS_MIN_MS
+            if event.event_type == UiEventType.BTN_BOTTOM_LONG
+            else LONG_PRESS_MIN_MS
+        )
+        if hold_ms < minimum_hold_ms:
+            return GuardResult(
+                GuardStatus.IGNORED_IN_STATE,
+                reason=f"Hold duration {hold_ms}ms < {minimum_hold_ms}ms",
+            )
 
     for b_key in ("brightness_pct", "pct"):
         if b_key in payload:
@@ -299,8 +315,10 @@ def route_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> RouteResu
         hold_ms = guarded.event.payload["hold_ms"]
         if hold_ms >= POWER_OFF_HOLD_MIN_MS:
             cmd_type = "BTN_TOP_POWER_OFF"
-        else:
+        elif hold_ms <= TOP_STOP_LONG_MAX_MS:
             cmd_type = "STOP_RECORD"
+        else:
+            cmd_type = "BTN_TOP_LONG"
     else:
         cmd_type = UI_TO_CORE_COMMAND_MAP.get(ev_name, ev_name)
     return RouteResult(

@@ -99,6 +99,7 @@ class StepSchedulerEndToEndTests(unittest.TestCase):
 
     def test_zoom_controls_update_snapshot_and_zoom_overlay_expires_after_inactivity(self):
         scheduler = StepScheduler(zoom_level=14)
+        scheduler.run_step()
         scheduler.ui_controls.open_zoom_overlay()
         scheduler.ui_controls.step_zoom(1)
         zoomed = scheduler.run_step()
@@ -132,6 +133,7 @@ class StepSchedulerEndToEndTests(unittest.TestCase):
 
     def test_zoom_overlay_renders_from_snapshot(self):
         scheduler = StepScheduler()
+        scheduler.run_step()
         scheduler.ui_controls.open_zoom_overlay()
         result = scheduler.run_step()
         base_map = Image.new("RGB", (IMOLED_disp.SCREEN_W, IMOLED_disp.SCREEN_H))
@@ -161,6 +163,7 @@ class StepSchedulerEndToEndTests(unittest.TestCase):
 
     def test_brightness_overlay_flows_through_snapshot_and_renders_within_bounds(self):
         scheduler = StepScheduler()
+        scheduler.run_step()
         scheduler.ui_controls.open_brightness_overlay()
         scheduler.step_active_overlay(-1)
         result = scheduler.run_step()

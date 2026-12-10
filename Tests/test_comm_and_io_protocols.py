@@ -27,7 +27,10 @@ def valid_payload(event_type):
             "timestamp_ms": 10,
             "active_overlay": comm.OverlayType.NONE,
         },
-        comm.UiEventType.BTN_BOTTOM_LONG: {"timestamp_ms": 10, "hold_ms": 1000},
+        comm.UiEventType.BTN_BOTTOM_LONG: {
+            "timestamp_ms": 10,
+            "hold_ms": comm.BOTTOM_LONG_PRESS_MIN_MS,
+        },
         comm.UiEventType.OPEN_OVERLAY: {
             "overlay": comm.OverlayType.BRIGHTNESS,
             "timeout_ms": 3000,
@@ -98,7 +101,9 @@ class MessageAndSnapshotProtocolTests(unittest.TestCase):
         )
         self.assertEqual((comm.ZOOM_MIN_LEVEL, comm.ZOOM_MAX_LEVEL), (11, 16))
         self.assertEqual(comm.LONG_PRESS_MIN_MS, 1000)
-        self.assertEqual(comm.POWER_OFF_HOLD_MIN_MS, 3000)
+        self.assertEqual(comm.BOTTOM_LONG_PRESS_MIN_MS, 1500)
+        self.assertEqual(comm.POWER_ON_HOLD_MIN_MS, 4000)
+        self.assertEqual(comm.POWER_OFF_HOLD_MIN_MS, 4000)
         self.assertEqual(comm.DEFAULT_OVERLAY_TIMEOUT_MS, 3000)
         self.assertEqual(comm.DEFAULT_OVERLAY_STEP, 1)
 
@@ -255,13 +260,16 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                 self.assertIsNone(result.command_type)
 
     def test_long_press_thresholds_and_bottom_short_press(self):
-        for event_type in (comm.UiEventType.BTN_TOP_LONG, comm.UiEventType.BTN_BOTTOM_LONG):
+        for event_type, minimum in (
+            (comm.UiEventType.BTN_TOP_LONG, comm.LONG_PRESS_MIN_MS),
+            (comm.UiEventType.BTN_BOTTOM_LONG, comm.BOTTOM_LONG_PRESS_MIN_MS),
+        ):
             for hold_ms, expected in (
-                (comm.LONG_PRESS_MIN_MS - 1, comm.RouteStatus.IGNORED),
-                (comm.LONG_PRESS_MIN_MS, comm.RouteStatus.ROUTED),
-                (comm.LONG_PRESS_MIN_MS + 1, comm.RouteStatus.ROUTED),
+                (minimum - 1, comm.RouteStatus.IGNORED),
+                (minimum, comm.RouteStatus.ROUTED),
+                (minimum + 1, comm.RouteStatus.ROUTED),
                 (2999, comm.RouteStatus.ROUTED),
-                (3000, comm.RouteStatus.ROUTED),
+                (4000, comm.RouteStatus.ROUTED),
                 (5000, comm.RouteStatus.ROUTED),
             ):
                 with self.subTest(event_type=event_type, hold_ms=hold_ms):
@@ -272,8 +280,9 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
         for hold_ms, expected_command in (
             (1000, "STOP_RECORD"),
             (2999, "STOP_RECORD"),
-            (3000, "BTN_TOP_POWER_OFF"),
-            (5000, "BTN_TOP_POWER_OFF"),
+            (3000, "BTN_TOP_LONG"),
+            (3999, "BTN_TOP_LONG"),
+            (4000, "BTN_TOP_POWER_OFF"),
         ):
             with self.subTest(hold_ms=hold_ms):
                 result = comm.route_ui_event(

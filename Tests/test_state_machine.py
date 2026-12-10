@@ -434,7 +434,7 @@ class NavigationStateMachineTests(unittest.TestCase):
                     machine.gpx_recorder = recorder
                     initial_session = machine.session_counter
 
-                    payload = {"hold_ms": 3000} if event_type == "BTN_TOP_LONG" else {}
+                    payload = {"hold_ms": 4000} if event_type == "BTN_TOP_LONG" else {}
                     self.assertTrue(machine.handle_event(event_type, payload))
                     self.assertTrue(recorder.closed)
                     self.assertEqual(machine.session_counter, initial_session + 1)
@@ -456,7 +456,7 @@ class NavigationStateMachineTests(unittest.TestCase):
                             machine.handle_event("TOGGLE_RECORD")
                         machine.recorded_points = [10]
 
-                    self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+                    self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
                     self.assertEqual(machine.state, SystemState.POWER_OFF)
                     if substate in (NavSubState.RECORDING, NavSubState.PAUSED):
                         self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
@@ -467,7 +467,7 @@ class NavigationStateMachineTests(unittest.TestCase):
             with self.subTest(state=state):
                 machine = NavigationStateMachine()
                 machine.state = state
-                self.assertFalse(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+                self.assertFalse(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
                 self.assertEqual(machine.state, state)
 
     def test_bl11_tier_two_wakes_from_power_off_to_power_on(self):
@@ -476,7 +476,7 @@ class NavigationStateMachineTests(unittest.TestCase):
         machine.boot_elapsed_sec = 99.0
         machine.error_message = "old error"
 
-        self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 3000}))
+        self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
         self.assertEqual(machine.state, SystemState.POWER_ON)
         self.assertEqual(machine.boot_elapsed_sec, 0.0)
         self.assertEqual(machine.error_message, "")

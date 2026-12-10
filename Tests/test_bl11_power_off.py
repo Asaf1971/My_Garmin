@@ -61,15 +61,13 @@ class BL11PowerOffTests(unittest.TestCase):
                     self.assertEqual(machine.recorded_points, [])
                     self.assertEqual(machine.state, SystemState.NAV_RECORDING)
 
-    def test_tier_one_and_short_press_do_not_power_off_idle_nav(self):
+    def test_tier_one_does_not_power_off_idle_nav(self):
         machine = NavigationStateMachine()
         machine.transition_to(SystemState.MAIN_MENU)
         machine.transition_to(SystemState.NAV_RECORDING)
-        for hold_ms in (1, 999, 1000, 2999):
+        for hold_ms in (1000, 2999):
             with self.subTest(hold_ms=hold_ms):
-                event = "BTN_TOP_SHORT" if hold_ms < 1000 else "BTN_TOP_LONG"
-                payload = {} if hold_ms < 1000 else {"hold_ms": hold_ms}
-                machine.handle_event(event, payload)
+                self.route_top_long(machine, hold_ms)
                 self.assertEqual(machine.state, SystemState.NAV_RECORDING)
                 self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
 
@@ -77,7 +75,7 @@ class BL11PowerOffTests(unittest.TestCase):
         machine = NavigationStateMachine()
         machine.transition_to(SystemState.MAIN_MENU)
         machine.transition_to(SystemState.NAV_RECORDING)
-        for hold_ms in (3000, 5000):
+        for hold_ms in (4000, 5000):
             with self.subTest(hold_ms=hold_ms):
                 self.route_top_long(machine, hold_ms)
                 self.assertEqual(machine.state, SystemState.POWER_OFF)
@@ -91,7 +89,7 @@ class BL11PowerOffTests(unittest.TestCase):
                 recorder = FakeGpxRecorder()
                 machine.gpx_recorder = recorder
                 initial_session = machine.session_counter
-                self.route_top_long(machine, 3000)
+                self.route_top_long(machine, 4000)
                 self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
                 self.assertEqual(machine.session_counter, initial_session + 1)
                 self.assertEqual(machine.recorded_points, [])
@@ -109,7 +107,7 @@ class BL11PowerOffTests(unittest.TestCase):
                     machine = NavigationStateMachine()
                     machine.power_level = power_level
                     machine.state = state
-                    self.route_top_long(machine, 3000)
+                    self.route_top_long(machine, 4000)
                     self.assertEqual(machine.state, SystemState.POWER_OFF)
 
     def test_tier_two_is_blocked_in_power_on_and_firmware_update(self):
@@ -117,17 +115,17 @@ class BL11PowerOffTests(unittest.TestCase):
             with self.subTest(state=state):
                 machine = NavigationStateMachine()
                 machine.state = state
-                self.route_top_long(machine, 3000)
+                self.route_top_long(machine, 4000)
                 self.assertEqual(machine.state, state)
 
     def test_long_press_from_power_off_wakes_to_power_on(self):
         machine = NavigationStateMachine()
         machine.transition_to(SystemState.MAIN_MENU)
-        self.route_top_long(machine, 3000)
+        self.route_top_long(machine, 4000)
         self.assertEqual(machine.state, SystemState.POWER_OFF)
         machine.error_message = "old error"
         machine.boot_elapsed_sec = 99.0
-        self.route_top_long(machine, 3000)
+        self.route_top_long(machine, 4000)
         self.assertEqual(machine.state, SystemState.POWER_ON)
         self.assertEqual(machine.error_message, "")
         self.assertEqual(machine.boot_elapsed_sec, 0.0)
@@ -143,7 +141,7 @@ class BL11PowerOffTests(unittest.TestCase):
                     machine.gpx_recorder = recorder
                     initial_session = machine.session_counter
 
-                    self.route_top_long(machine, 3000)
+                    self.route_top_long(machine, 4000)
 
                     self.assertEqual(machine.state, SystemState.POWER_OFF)
                     if substate in (NavSubState.RECORDING, NavSubState.PAUSED):

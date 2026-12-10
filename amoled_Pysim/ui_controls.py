@@ -1,14 +1,24 @@
 """Validated zoom and overlay controls for the deterministic UI scheduler."""
 
 import math
+from dataclasses import dataclass
 from enum import Enum
+from typing import TYPE_CHECKING
 
 try:
     from .comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
         BRIGHTNESS_MIN_PCT,
+        BOTTOM_LONG_PRESS_MIN_MS,
+        BOTTOM_SHORT_MAX_MS,
+        BOTTOM_SHORT_MIN_MS,
         DEFAULT_OVERLAY_TIMEOUT_MS,
+        POWER_ON_HOLD_MIN_MS,
+        POWER_OFF_HOLD_MIN_MS,
+        TOP_SHORT_MAX_MS,
+        TOP_SHORT_MIN_MS,
+        TOP_STOP_LONG_MIN_MS,
         CloseOverlayReason,
         OverlayType,
         UiEvent,
@@ -16,13 +26,22 @@ try:
         ZOOM_MAX_LEVEL,
         ZOOM_MIN_LEVEL,
         guard_ui_event,
+        route_ui_event,
     )
 except ImportError:
     from comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
         BRIGHTNESS_MIN_PCT,
+        BOTTOM_LONG_PRESS_MIN_MS,
+        BOTTOM_SHORT_MAX_MS,
+        BOTTOM_SHORT_MIN_MS,
         DEFAULT_OVERLAY_TIMEOUT_MS,
+        POWER_ON_HOLD_MIN_MS,
+        POWER_OFF_HOLD_MIN_MS,
+        TOP_SHORT_MAX_MS,
+        TOP_SHORT_MIN_MS,
+        TOP_STOP_LONG_MIN_MS,
         CloseOverlayReason,
         OverlayType,
         UiEvent,
@@ -30,15 +49,30 @@ except ImportError:
         ZOOM_MAX_LEVEL,
         ZOOM_MIN_LEVEL,
         guard_ui_event,
+        route_ui_event,
     )
 
 from display import IMOLED_disp
+
+if TYPE_CHECKING:
+    try:
+        from .state_machine import NavigationStateMachine
+    except ImportError:
+        from state_machine import NavigationStateMachine
 
 
 class UiControlAction(str, Enum):
     UNHANDLED = "UNHANDLED"
     HANDLED = "HANDLED"
     SLIDER_DRAG = "SLIDER_DRAG"
+
+
+@dataclass
+class _ButtonHoldState:
+    started_at_ms: int
+    stage_one_triggered: bool = False
+    stage_two_triggered: bool = False
+    long_action_triggered: bool = False
 
 
 def zoom_level_to_slider_y(zoom_level: int) -> int:
@@ -101,18 +135,21 @@ class UiControls:
         self.active_overlay = OverlayType.NONE
         self._overlay_expires_at_sec: float | None = None
         self._slider_dragging = False
+        self._button_holds: dict[str, _ButtonHoldState] = {}
 
     def _guard_event(
         self,
         event_type: UiEventType,
         payload: dict,
+        *,
+        current_state: str = "IDLE_NAV",
     ) -> UiEvent:
         event = UiEvent(
             event_type=event_type,
             timestamp_ms=max(0, int(round(self._sim_time_sec * 1000))),
             payload=payload,
         )
-        guarded = guard_ui_event(event)
+        guarded = guard_ui_event(event, current_state=current_state)
         if not guarded.accepted or guarded.event is None:
             raise ValueError(f"Invalid UI control event: {guarded.reason}")
         return guarded.event
@@ -159,6 +196,20 @@ class UiControls:
 
     def open_brightness_overlay(self) -> None:
         self._open_overlay(OverlayType.BRIGHTNESS)
+
+    def close_overlay(self, reason: CloseOverlayReason) -> bool:
+        if not isinstance(reason, CloseOverlayReason):
+            raise ValueError("reason must be a CloseOverlayReason")
+        if self.active_overlay == OverlayType.NONE:
+            return False
+        self._guard_event(
+            UiEventType.CLOSE_OVERLAY,
+            {"reason": reason},
+        )
+        self.active_overlay = OverlayType.NONE
+        self._overlay_expires_at_sec = None
+        self._slider_dragging = False
+        return True
 
     def sync_user_brightness_pct(self, brightness_pct: int) -> None:
         self.brightness_pct = self._normalize_brightness_pct(brightness_pct)
@@ -235,12 +286,241 @@ class UiControls:
             return self.step_zoom(delta)
         return None
 
+    def handle_button_press(
+        self,
+        button: str,
+        duration_ms: int,
+        state_machine: "NavigationStateMachine",
+        *,
+        point_idx: int | None = None,
+        timestamp_ms: int | None = None,
+    ) -> bool:
+        """Validate and route a simulated top/bottom button press."""
+        if button not in ("TOP", "BOTTOM"):
+            raise ValueError("button must be 'TOP' or 'BOTTOM'")
+        if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
+            raise ValueError("duration_ms must be a non-negative integer")
+
+        event_type: UiEventType | None = None
+        event_hold_ms = duration_ms
+        if button == "TOP":
+            if (
+                state_machine.state.value == "POWER_OFF"
+                and duration_ms >= POWER_ON_HOLD_MIN_MS
+            ):
+                event_type = UiEventType.BTN_TOP_LONG
+                event_hold_ms = POWER_ON_HOLD_MIN_MS
+            elif state_machine.state.value == "POWER_OFF":
+                return False
+            elif TOP_SHORT_MIN_MS <= duration_ms <= TOP_SHORT_MAX_MS:
+                event_type = UiEventType.BTN_TOP_SHORT
+            elif duration_ms >= TOP_STOP_LONG_MIN_MS:
+                event_type = UiEventType.BTN_TOP_LONG
+                event_hold_ms = (
+                    POWER_OFF_HOLD_MIN_MS
+                    if duration_ms >= POWER_OFF_HOLD_MIN_MS
+                    else TOP_STOP_LONG_MIN_MS
+                )
+        elif duration_ms >= BOTTOM_LONG_PRESS_MIN_MS:
+            event_type = UiEventType.BTN_BOTTOM_LONG
+        elif BOTTOM_SHORT_MIN_MS <= duration_ms <= BOTTOM_SHORT_MAX_MS:
+            event_type = UiEventType.BTN_BOTTOM_SHORT
+
+        if event_type is None:
+            return False
+
+        if timestamp_ms is None:
+            timestamp_ms = max(1, int(round(self._sim_time_sec * 1000)))
+        elif (
+            isinstance(timestamp_ms, bool)
+            or not isinstance(timestamp_ms, int)
+            or timestamp_ms < 0
+        ):
+            raise ValueError("timestamp_ms must be a non-negative integer")
+        else:
+            timestamp_ms = max(1, timestamp_ms)
+        if event_type in (UiEventType.BTN_TOP_SHORT, UiEventType.BTN_BOTTOM_SHORT):
+            payload = {
+                "timestamp_ms": timestamp_ms,
+                "active_overlay": self.active_overlay,
+            }
+        else:
+            payload = {
+                "timestamp_ms": timestamp_ms,
+                "hold_ms": event_hold_ms,
+            }
+        event = UiEvent(event_type, timestamp_ms=timestamp_ms, payload=payload)
+        route = route_ui_event(event, current_state=state_machine.state.value)
+        if not route.routed or route.command_type is None:
+            return False
+
+        if event_type in (UiEventType.BTN_TOP_SHORT, UiEventType.BTN_BOTTOM_SHORT):
+            if self.active_overlay in (OverlayType.BRIGHTNESS, OverlayType.ZOOM):
+                delta = 1 if event_type == UiEventType.BTN_TOP_SHORT else -1
+                self.step_active_overlay(delta)
+                if self.active_overlay == OverlayType.BRIGHTNESS:
+                    if not state_machine.handle_event(
+                        "SET_BRIGHTNESS_PCT",
+                        {"pct": self.brightness_pct},
+                    ):
+                        raise ValueError(
+                            f"Unable to apply brightness setting: {self.brightness_pct}"
+                        )
+                    self.sync_user_brightness_pct(state_machine.user_brightness_pct)
+                return True
+
+        previous_state = state_machine.state
+        previous_nav_substate = state_machine.nav_substate
+        command_payload = dict(route.payload or {})
+        if point_idx is not None:
+            command_payload["point_idx"] = point_idx
+        handled = state_machine.handle_event(route.command_type, command_payload)
+        if (
+            state_machine.state != previous_state
+            or state_machine.nav_substate != previous_nav_substate
+        ):
+            self.close_overlay(CloseOverlayReason.STATE_CHANGE)
+        return handled
+
+    def update_button_state(
+        self,
+        button: str,
+        pressed: bool,
+        timestamp_ms: int,
+        state_machine: "NavigationStateMachine",
+        *,
+        point_idx: int | None = None,
+    ) -> bool:
+        """Track a held button and dispatch each long-press stage as it is crossed."""
+        if button not in ("TOP", "BOTTOM"):
+            raise ValueError("button must be 'TOP' or 'BOTTOM'")
+        if not isinstance(pressed, bool):
+            raise ValueError("pressed must be a bool")
+        if (
+            isinstance(timestamp_ms, bool)
+            or not isinstance(timestamp_ms, int)
+            or timestamp_ms < 0
+        ):
+            raise ValueError("timestamp_ms must be a non-negative integer")
+
+        hold = self._button_holds.get(button)
+        if pressed:
+            if hold is None:
+                self._button_holds[button] = _ButtonHoldState(timestamp_ms)
+                return False
+            elapsed_ms = self._button_hold_elapsed(hold, timestamp_ms)
+            return self._dispatch_button_hold_thresholds(
+                button,
+                hold,
+                elapsed_ms,
+                timestamp_ms,
+                state_machine,
+                point_idx,
+            )
+
+        if hold is None:
+            return False
+        elapsed_ms = self._button_hold_elapsed(hold, timestamp_ms)
+        handled = self._dispatch_button_hold_thresholds(
+            button,
+            hold,
+            elapsed_ms,
+            timestamp_ms,
+            state_machine,
+            point_idx,
+        )
+        if not hold.long_action_triggered:
+            handled = (
+                self.handle_button_press(
+                    button,
+                    elapsed_ms,
+                    state_machine,
+                    point_idx=point_idx,
+                    timestamp_ms=timestamp_ms,
+                )
+                or handled
+            )
+        del self._button_holds[button]
+        return handled
+
+    @staticmethod
+    def _button_hold_elapsed(
+        hold: _ButtonHoldState,
+        timestamp_ms: int,
+    ) -> int:
+        elapsed_ms = timestamp_ms - hold.started_at_ms
+        if elapsed_ms < 0:
+            raise ValueError("timestamp_ms must be non-decreasing during a button hold")
+        return elapsed_ms
+
+    def _dispatch_button_hold_thresholds(
+        self,
+        button: str,
+        hold: _ButtonHoldState,
+        elapsed_ms: int,
+        timestamp_ms: int,
+        state_machine: "NavigationStateMachine",
+        point_idx: int | None,
+    ) -> bool:
+        handled = False
+        if button == "TOP":
+            if state_machine.state.value == "POWER_OFF":
+                if elapsed_ms >= POWER_ON_HOLD_MIN_MS and not hold.stage_two_triggered:
+                    handled = self.handle_button_press(
+                        button,
+                        POWER_ON_HOLD_MIN_MS,
+                        state_machine,
+                        point_idx=point_idx,
+                        timestamp_ms=timestamp_ms,
+                    )
+                    hold.stage_two_triggered = True
+                    hold.long_action_triggered = True
+                return handled
+
+            if elapsed_ms >= TOP_STOP_LONG_MIN_MS and not hold.stage_one_triggered:
+                handled = self.handle_button_press(
+                    button,
+                    TOP_STOP_LONG_MIN_MS,
+                    state_machine,
+                    point_idx=point_idx,
+                    timestamp_ms=timestamp_ms,
+                ) or handled
+                hold.stage_one_triggered = True
+                hold.long_action_triggered = True
+            if elapsed_ms >= POWER_OFF_HOLD_MIN_MS and not hold.stage_two_triggered:
+                handled = self.handle_button_press(
+                    button,
+                    POWER_OFF_HOLD_MIN_MS,
+                    state_machine,
+                    point_idx=point_idx,
+                    timestamp_ms=timestamp_ms,
+                ) or handled
+                hold.stage_two_triggered = True
+                hold.long_action_triggered = True
+        elif elapsed_ms >= BOTTOM_LONG_PRESS_MIN_MS and not hold.stage_two_triggered:
+            handled = self.handle_button_press(
+                button,
+                BOTTOM_LONG_PRESS_MIN_MS,
+                state_machine,
+                point_idx=point_idx,
+                timestamp_ms=timestamp_ms,
+            )
+            hold.stage_two_triggered = True
+            hold.long_action_triggered = True
+        return handled
+
     def handle_pointer_down(self, position: tuple[int, int]) -> UiControlAction:
         self._slider_dragging = False
         if self._contains(IMOLED_disp.BRIGHTNESS_OVERLAY_OPEN_BOUNDS, position):
+            if self.active_overlay == OverlayType.BRIGHTNESS:
+                self.close_overlay(CloseOverlayReason.USER_TAP)
+                return UiControlAction.HANDLED
             self.open_brightness_overlay()
             return UiControlAction.HANDLED
         if self._contains(IMOLED_disp.ZOOM_OVERLAY_OPEN_BOUNDS, position):
+            if self.active_overlay == OverlayType.ZOOM:
+                self.close_overlay(CloseOverlayReason.USER_TAP)
+                return UiControlAction.HANDLED
             self.open_zoom_overlay()
             return UiControlAction.HANDLED
         if (
@@ -257,6 +537,9 @@ class UiControls:
             self.set_zoom_from_slider(position[1])
             self._slider_dragging = True
             return UiControlAction.SLIDER_DRAG
+        if self.active_overlay != OverlayType.NONE:
+            self.close_overlay(CloseOverlayReason.USER_TAP)
+            return UiControlAction.UNHANDLED
         return UiControlAction.UNHANDLED
 
     def handle_pointer_move(self, position: tuple[int, int]) -> bool:
@@ -287,12 +570,7 @@ class UiControls:
             and self._overlay_expires_at_sec is not None
             and self._sim_time_sec >= self._overlay_expires_at_sec
         ):
-            self._guard_event(
-                UiEventType.CLOSE_OVERLAY,
-                {"reason": CloseOverlayReason.TIMEOUT},
-            )
-            self.active_overlay = OverlayType.NONE
-            self._overlay_expires_at_sec = None
+            self.close_overlay(CloseOverlayReason.TIMEOUT)
 
     @staticmethod
     def _contains(

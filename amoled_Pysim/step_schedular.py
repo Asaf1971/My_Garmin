@@ -12,6 +12,7 @@ try:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
+        CloseOverlayReason,
         OverlayType,
         RenderSnapshot,
         capture_solution_snapshot,
@@ -27,6 +28,7 @@ except ImportError:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
+        CloseOverlayReason,
         OverlayType,
         RenderSnapshot,
         capture_solution_snapshot,
@@ -81,6 +83,10 @@ class StepScheduler:
         self.state_machine = state_machine or NavigationStateMachine(
             boot_duration_sec=boot_duration_sec,
         )
+        self._last_ui_state = (
+            self.state_machine.state,
+            self.state_machine.nav_substate,
+        )
         self.map_orientation = MapOrientation.HEAD_UP
         self.sim_time_sec = 0.0
         self.ui_controls = UiControls(
@@ -116,6 +122,44 @@ class StepScheduler:
             force=brightness_overlay_open,
         )
         return result
+
+    def handle_button_press(self, button: str, duration_ms: int) -> bool:
+        handled = self.ui_controls.handle_button_press(
+            button,
+            duration_ms,
+            self.state_machine,
+            point_idx=self.route_index if self.route_index >= 0 else None,
+        )
+        self._last_ui_state = (
+            self.state_machine.state,
+            self.state_machine.nav_substate,
+        )
+        return handled
+
+    def update_button_state(
+        self,
+        button: str,
+        pressed: bool,
+        timestamp_ms: int,
+    ) -> bool:
+        handled = self.ui_controls.update_button_state(
+            button,
+            pressed,
+            timestamp_ms,
+            self.state_machine,
+            point_idx=self.route_index if self.route_index >= 0 else None,
+        )
+        self._close_overlay_on_control_state_change()
+        return handled
+
+    def _close_overlay_on_control_state_change(self) -> None:
+        current_state = (
+            self.state_machine.state,
+            self.state_machine.nav_substate,
+        )
+        if current_state != self._last_ui_state:
+            self.ui_controls.close_overlay(CloseOverlayReason.STATE_CHANGE)
+            self._last_ui_state = current_state
 
     def handle_ui_pointer_down(
         self,
@@ -215,6 +259,7 @@ class StepScheduler:
             self.set_map_orientation(map_orientation)
 
         self._advance_system_state(dt_sec)
+        self._close_overlay_on_control_state_change()
         self.ui_controls.sync_user_brightness_pct(
             self.state_machine.user_brightness_pct
         )
@@ -224,6 +269,7 @@ class StepScheduler:
                 "CYCLE_RECORDING",
                 {"point_idx": self.route_index},
             )
+            self._close_overlay_on_control_state_change()
         tick = NavTickInput(
             dt_sec=dt_sec,
             sim_time_sec=self.sim_time_sec,

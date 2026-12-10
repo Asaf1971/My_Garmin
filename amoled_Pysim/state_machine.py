@@ -4,14 +4,22 @@ try:
     from .comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        POWER_OFF_HOLD_MIN_MS as COMM_POWER_OFF_HOLD_MIN_MS,
+        POWER_ON_HOLD_MIN_MS as COMM_POWER_ON_HOLD_MIN_MS,
         SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
+        TOP_STOP_LONG_MAX_MS,
+        TOP_STOP_LONG_MIN_MS,
         quantize_brightness_pct,
     )
 except ImportError:
     from comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        POWER_OFF_HOLD_MIN_MS as COMM_POWER_OFF_HOLD_MIN_MS,
+        POWER_ON_HOLD_MIN_MS as COMM_POWER_ON_HOLD_MIN_MS,
         SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
+        TOP_STOP_LONG_MAX_MS,
+        TOP_STOP_LONG_MIN_MS,
         quantize_brightness_pct,
     )
 
@@ -48,7 +56,8 @@ class NavigationStateMachine:
     LOW_POWER_MIN_BRIGHTNESS_PCT: int = COMM_LOW_POWER_BRIGHTNESS_PCT
     SAFE_MODE_BRIGHTNESS_PCT: int = COMM_SAFE_MODE_BRIGHTNESS_PCT
     SAFE_MODE_ENTER_VOLT: float = 2.4
-    POWER_OFF_HOLD_MIN_MS: int = 3000
+    POWER_OFF_HOLD_MIN_MS: int = COMM_POWER_OFF_HOLD_MIN_MS
+    POWER_ON_HOLD_MIN_MS: int = COMM_POWER_ON_HOLD_MIN_MS
 
     def __init__(self, boot_duration_sec: float = 1.0):
         self.boot_duration_sec = boot_duration_sec
@@ -210,18 +219,18 @@ class NavigationStateMachine:
             hold_ms = payload.get("hold_ms", 0)
             if isinstance(hold_ms, bool) or not isinstance(hold_ms, int):
                 return False
-            power_off_action = event_type == "BTN_TOP_POWER_OFF" or hold_ms >= self.POWER_OFF_HOLD_MIN_MS
 
             if self.state == SystemState.POWER_OFF:
-                if power_off_action:
+                if hold_ms >= self.POWER_ON_HOLD_MIN_MS:
                     return self.transition_to(SystemState.POWER_ON, "Wake from power-off")
                 return False
 
+            power_off_action = (
+                event_type == "BTN_TOP_POWER_OFF"
+                or hold_ms >= self.POWER_OFF_HOLD_MIN_MS
+            )
             if power_off_action:
-                if (
-                    self.state == SystemState.NAV_RECORDING
-                    and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
-                ):
+                if self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED):
                     self.stop_recording()
                 if self.state in (
                     SystemState.MAIN_MENU,
@@ -233,12 +242,35 @@ class NavigationStateMachine:
                 return False
 
             if (
-                1000 <= hold_ms < self.POWER_OFF_HOLD_MIN_MS
+                TOP_STOP_LONG_MIN_MS <= hold_ms <= TOP_STOP_LONG_MAX_MS
                 and self.state == SystemState.NAV_RECORDING
                 and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
             ):
                 self.stop_recording()
             return True
+        if event_type == "BTN_TOP_SHORT":
+            if self.state != SystemState.NAV_RECORDING:
+                return False
+            self.toggle_record_or_pause(payload.get("point_idx"))
+            return True
+        if event_type == "BTN_BOTTOM_SHORT":
+            return True
+        if event_type == "BTN_BOTTOM_LONG":
+            if self.state in (SystemState.POWER_ON, SystemState.POWER_OFF):
+                return False
+            if self.state == SystemState.NAV_RECORDING:
+                target_state = SystemState.MAIN_MENU
+            elif self.state == SystemState.MAIN_MENU:
+                target_state = SystemState.NAV_RECORDING
+            elif self.state == SystemState.SETTINGS:
+                target_state = (
+                    SystemState.NAV_RECORDING
+                    if self.prev_state == SystemState.NAV_RECORDING
+                    else SystemState.MAIN_MENU
+                )
+            else:
+                target_state = SystemState.MAIN_MENU
+            return self.transition_to(target_state, "Bottom-button navigation")
         if event_type == "STOP_RECORD":
             if (
                 self.state == SystemState.NAV_RECORDING
@@ -305,8 +337,6 @@ class NavigationStateMachine:
             print("[NAV] Recording RESUMED")
 
     def stop_recording(self):
-        if self.state != SystemState.NAV_RECORDING:
-            return
         if self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED):
             print(f"[NAV] Recording STOPPED & SAVED Session #{self.session_counter} ({self.recorded_points_count} pts)")
             self.session_counter += 1
