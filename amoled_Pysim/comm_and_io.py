@@ -589,7 +589,7 @@ class RenderSnapshot:
     lon: float = 0.0
     heading_deg: float = 0.0
     map_orientation: str = MapOrientation.HEAD_UP.value  # "HEAD_UP" | "NORTH_UP"
-    rec_state: str = "IDLE"                                # "IDLE" | "REC" | "PAUSE"
+    rec_state: str = "IDLE"  # "IDLE"/"IDLE_NAV" | "REC"/"RECORDING" | "PAUSE"/"PAUSED"
     distance_km: float = 0.0
     speed_kmh: float = 0.0
     elev_gain_m: float = 0.0

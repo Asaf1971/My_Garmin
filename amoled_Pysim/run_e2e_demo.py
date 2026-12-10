@@ -40,6 +40,7 @@ def main() -> None:
                 dt_sec = 1.0 / TARGET_FPS
 
             manual_toggle = False
+            cycle_recording = False
             for event in pygame.event.get():
                 if event.type == pygame.QUIT:
                     running = False
@@ -48,6 +49,8 @@ def main() -> None:
                         running = False
                     elif event.key == pygame.K_m:
                         manual_toggle = True
+                    elif event.key == pygame.K_r:
+                        cycle_recording = True
                 elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                     renderer.handle_click(event.pos)
 
@@ -55,7 +58,11 @@ def main() -> None:
                 break
 
             step_num += 1
-            result = scheduler.run_step(dt_sec=dt_sec, toggle_orientation=manual_toggle)
+            result = scheduler.run_step(
+                dt_sec=dt_sec,
+                toggle_orientation=manual_toggle,
+                cycle_recording=cycle_recording,
+            )
             renderer.draw(screen, result.frame)
 
             ori = getattr(
@@ -64,7 +71,8 @@ def main() -> None:
                 result.snapshot.map_orientation,
             )
             pygame.display.set_caption(
-                f"Step {step_num}/{TOTAL_STEPS} | idx={result.route_index} | {ori}"
+                f"Step {step_num}/{TOTAL_STEPS} | idx={result.route_index} | "
+                f"{ori} | REC={result.snapshot.rec_state} | M=map R=record cycle"
             )
             pygame.display.flip()
     finally:

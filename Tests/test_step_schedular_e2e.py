@@ -6,11 +6,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from PIL import Image
+
 from display import IMOLED_disp
 from amoled_Pysim.Render_display import DisplayRenderer
 from amoled_Pysim.comm_and_io import MapOrientation, NavGpsStatus, RenderSnapshot
 from amoled_Pysim.step_schedular import StepScheduler, run_e2e_route
-from amoled_Pysim.state_machine import SystemState
+from amoled_Pysim.state_machine import NavSubState, SystemState
 
 
 _TWO_POINT_GPX = """<?xml version="1.0" encoding="UTF-8"?>
@@ -25,6 +27,59 @@ _TWO_POINT_GPX = """<?xml version="1.0" encoding="UTF-8"?>
 
 
 class StepSchedulerEndToEndTests(unittest.TestCase):
+    def test_recording_states_render_in_their_non_overlapping_top_bar_bounds(self):
+        scheduler = StepScheduler()
+        idle = scheduler.run_step()
+        self.assertEqual(idle.snapshot.rec_state, NavSubState.IDLE_NAV.value)
+
+        recording = scheduler.run_step(cycle_recording=True)
+        self.assertEqual(recording.snapshot.rec_state, NavSubState.RECORDING.value)
+
+        paused = scheduler.run_step(cycle_recording=True)
+        self.assertEqual(paused.snapshot.rec_state, NavSubState.PAUSED.value)
+
+        stopped = scheduler.run_step(cycle_recording=True)
+        self.assertEqual(stopped.snapshot.rec_state, NavSubState.IDLE_NAV.value)
+
+        badge_x0, badge_y0, badge_x1, badge_y1 = IMOLED_disp.REC_STATUS_BOUNDS
+        orientation_x0, _, orientation_x1, _ = IMOLED_disp.ORIENTATION_CONTROL_BOUNDS
+        self.assertGreater(badge_x0, orientation_x1)
+        self.assertGreater(badge_x0, 48)
+        self.assertGreater(badge_x0, 112)
+        self.assertGreater(badge_x0, 190)
+        self.assertGreater(badge_x0, 236)
+        self.assertLess(badge_x1, IMOLED_disp.SCREEN_W - 48)
+        self.assertGreaterEqual(badge_y0, 0)
+        self.assertLess(badge_y1, IMOLED_disp.TOP_BAR_END_Y)
+        self.assertGreater(badge_x0, orientation_x0)
+
+        base_map = Image.new("RGB", (IMOLED_disp.SCREEN_W, IMOLED_disp.SCREEN_H))
+        cases = (
+            (idle.snapshot.rec_state, (0, 0, 0), False),
+            (recording.snapshot.rec_state, (239, 68, 68), True),
+            (paused.snapshot.rec_state, (234, 179, 8), True),
+            (stopped.snapshot.rec_state, (0, 0, 0), False),
+            ("REC", (239, 68, 68), True),
+            ("PAUSE", (234, 179, 8), True),
+            ("IDLE", (0, 0, 0), False),
+        )
+        for rec_state, expected_color, visible in cases:
+            with self.subTest(rec_state=rec_state):
+                image = IMOLED_disp.render_amoled_hud(base_map, rec_state=rec_state)
+                edge_point = ((badge_x0 + badge_x1) // 2, badge_y0)
+                self.assertEqual(image.getpixel(edge_point), expected_color)
+                if visible:
+                    self.assertEqual(
+                        image.getpixel((badge_x0 + 4, (badge_y0 + badge_y1) // 2)),
+                        (18, 18, 20),
+                    )
+                    label_pixels = sum(
+                        image.getpixel((x, y)) == expected_color
+                        for x in range(badge_x0 + 4, badge_x1 - 3)
+                        for y in range(badge_y0 + 4, badge_y1 - 3)
+                    )
+                    self.assertGreater(label_pixels, 0)
+
     def test_loads_route_and_transitions_power_on_into_navigation(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             route_path = Path(temp_dir) / "route.gpx"

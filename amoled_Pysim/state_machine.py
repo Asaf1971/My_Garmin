@@ -234,6 +234,14 @@ class NavigationStateMachine:
         if event_type == "TOGGLE_RECORD":
             self.toggle_record_or_pause(payload.get("point_idx"))
             return True
+        if event_type == "CYCLE_RECORDING":
+            if self.state != SystemState.NAV_RECORDING:
+                return False
+            if self.nav_substate == NavSubState.PAUSED:
+                self.stop_recording()
+            else:
+                self.toggle_record_or_pause(payload.get("point_idx"))
+            return True
         if event_type == "GPS_FIX":
             point_idx = payload.get("point_idx")
             if point_idx is not None:

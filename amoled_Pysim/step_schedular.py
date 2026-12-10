@@ -126,9 +126,10 @@ class StepScheduler:
         *,
         sim_time_sec: float | None = None,
         toggle_orientation: bool = False,
+        cycle_recording: bool = False,
         map_orientation: MapOrientation | str | None = None,
     ) -> StepResult:
-        """Advance one deterministic frame; source, overlay, and budget hooks can be added here."""
+        """Advance one frame and apply requested state transitions before snapshot capture."""
         if isinstance(dt_sec, bool) or not isinstance(dt_sec, (int, float)):
             raise ValueError("dt_sec must be a finite positive number")
         dt_sec = float(dt_sec)
@@ -156,6 +157,11 @@ class StepScheduler:
 
         self._advance_system_state(dt_sec)
         sample = self._next_route_sample(self.sim_time_sec)
+        if cycle_recording:
+            self.state_machine.handle_event(
+                "CYCLE_RECORDING",
+                {"point_idx": self.route_index},
+            )
         tick = NavTickInput(
             dt_sec=dt_sec,
             sim_time_sec=self.sim_time_sec,

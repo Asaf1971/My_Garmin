@@ -13,6 +13,7 @@ SCREEN_H = 448
 TOP_BAR_END_Y = 36
 BOTTOM_BAR_START_Y = 408
 ORIENTATION_CONTROL_BOUNDS = (196, 4, 234, 32)
+REC_STATUS_BOUNDS = (248, 2, 304, 34)
 MAP_VIEWPORT_BOUNDS = (0, TOP_BAR_END_Y + 1, SCREEN_W, BOTTOM_BAR_START_Y)
 
 # פלטת 3 צבעים עקבית לשורת המידע התחתונה (על רקע שחור מלא #000000)
@@ -170,11 +171,29 @@ def render_amoled_hud(
         map_orientation=map_orientation,
     )
 
-    # תגית מצב הקלטה - מוצגת רק ב-REC או PAUSE (לא ב-IDLE)
-    if rec_state in ("REC", "PAUSE"):
-        rec_col = (239, 68, 68, 255) if rec_state == "REC" else (234, 179, 8, 255)
-        draw.rounded_rectangle([(244, 8), (308, 28)], radius=4, fill=(18, 18, 20, 255), outline=rec_col, width=2)
-        draw.text((251, 11), rec_state, fill=rec_col, font=f_top_sm)
+    # Recording substates arrive as RECORDING/PAUSED; legacy snapshots use REC/PAUSE.
+    rec_label = {
+        "REC": "REC",
+        "RECORDING": "REC",
+        "PAUSE": "PAUSE",
+        "PAUSED": "PAUSE",
+    }.get(rec_state)
+    if rec_label is not None:
+        rec_col = (239, 68, 68, 255) if rec_label == "REC" else (234, 179, 8, 255)
+        x0, y0, x1, y1 = REC_STATUS_BOUNDS
+        draw.rounded_rectangle(
+            [(x0, y0), (x1, y1)],
+            radius=5,
+            fill=(18, 18, 20, 255),
+            outline=rec_col,
+            width=2,
+        )
+        text_bounds = draw.textbbox((0, 0), rec_label, font=f_top_sm)
+        text_width = text_bounds[2] - text_bounds[0]
+        text_height = text_bounds[3] - text_bounds[1]
+        text_x = (x0 + x1 - text_width) // 2 - text_bounds[0]
+        text_y = (y0 + y1 - text_height) // 2 - text_bounds[1]
+        draw.text((text_x, text_y), rec_label, fill=rec_col, font=f_top_sm)
 
     # 2. שורה תחתונה קבועה (y: 408..448) - שחור מלא (#000000) + אייקון גלגל שיניים + 3 צבעים
     bot_y = BOTTOM_BAR_START_Y
