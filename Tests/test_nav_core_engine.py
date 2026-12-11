@@ -12,7 +12,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from amoled_Pysim import nav_core
+from amoled_Pysim import comm_and_io as comm, nav_core
 from amoled_Pysim.comm_and_io import (
     GpsSample,
     MapOrientation,
@@ -278,7 +278,8 @@ class NavigationEngineFallbackTests(unittest.TestCase):
                 encoding="utf-8",
             )
             loaded_engine = nav_core.NavigationEngine()
-            self.assertTrue(loaded_engine.load_last_known_pos(position_path))
+            lat, lon, alt_m = comm.read_last_known_position(position_path)
+            loaded_engine.set_last_known_pos(lat, lon, alt_m)
             self.assertEqual(
                 (loaded_engine.last_solution.lat, loaded_engine.last_solution.lon),
                 (45.25, 6.75),
@@ -288,7 +289,8 @@ class NavigationEngineFallbackTests(unittest.TestCase):
             invalid_path = Path(temp_dir) / "invalid.json"
             invalid_path.write_text('{"lat": 91, "lon": 0}', encoding="utf-8")
             before = loaded_engine.last_solution
-            self.assertFalse(loaded_engine.load_last_known_pos(invalid_path))
+            with self.assertRaises(ValueError):
+                comm.read_last_known_position(invalid_path)
             self.assertIs(loaded_engine.last_solution, before)
 
 

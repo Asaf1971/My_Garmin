@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
+import json
 import math
 import time
 from typing import Any, Literal
@@ -885,6 +886,23 @@ class DeterministicCommandQueue:
 
     def __len__(self) -> int:
         return len(self._queue)
+
+
+def read_last_known_position(path: Path | str) -> tuple[float, float, float | None]:
+    """Read and validate a saved position before passing it to navigation."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Saved position must be a JSON object")
+    lat = float(data["lat"])
+    lon = float(data["lon"])
+    if not math.isfinite(lat) or not math.isfinite(lon) or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError("Saved position contains invalid coordinates")
+    alt_m = data.get("alt_m")
+    if alt_m is not None:
+        alt_m = float(alt_m)
+        if not math.isfinite(alt_m):
+            raise ValueError("Saved position contains invalid altitude")
+    return lat, lon, alt_m
 
 
 def point_dict_to_gps_sample(

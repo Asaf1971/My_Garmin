@@ -1,8 +1,6 @@
 from collections import OrderedDict
 from dataclasses import dataclass
-import json
 import math
-from pathlib import Path
 from typing import Any
 
 try:
@@ -468,22 +466,6 @@ class NavigationEngine:
         self._gps_status = NavGpsStatus.IMU
         sol = self._compose_and_guard_solution(zoom_level=self.default_zoom_level)
         return sol
-
-    def load_last_known_pos(self, path: Path | str) -> bool:
-        """טוען last_known_pos מקובץ JSON אם קיים ומכיל lat ו-lon תקינים."""
-        p = Path(path)
-        if not p.exists():
-            return False
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            lat = float(data["lat"])
-            lon = float(data["lon"])
-            if math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
-                self.set_last_known_pos(lat, lon, data.get("alt_m"))
-                return True
-        except Exception:
-            return False
-        return False
 
     def push_imu_sample(self, sample: ImuSample) -> None:
         """נקודת כניסה עתידית להזנת IMU (Strapdown + KF) ללא שינוי חוזי comm_and_io."""
