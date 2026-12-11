@@ -218,35 +218,14 @@ class NavigationStateMachine:
         if event_type == "TICK":
             self.update(float(payload.get("dt_sec", 0.0)))
             return True
-        if event_type in ("BTN_TOP_LONG", "BTN_TOP_POWER_OFF"):
+        if event_type == "BTN_TOP_LONG":
             hold_ms = payload.get("hold_ms", 0)
             if isinstance(hold_ms, bool) or not isinstance(hold_ms, int):
                 return False
-
-            if self.state == SystemState.POWER_OFF:
-                if hold_ms >= self.POWER_ON_HOLD_MIN_MS:
-                    return self.transition_to(SystemState.POWER_ON, "Wake from power-off")
+            if self.state != SystemState.NAV_RECORDING:
                 return False
-
-            power_off_action = (
-                event_type == "BTN_TOP_POWER_OFF"
-                or hold_ms >= self.POWER_OFF_HOLD_MIN_MS
-            )
-            if power_off_action:
-                if self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED):
-                    self.stop_recording()
-                if self.state in (
-                    SystemState.MAIN_MENU,
-                    SystemState.NAV_RECORDING,
-                    SystemState.SETTINGS,
-                    SystemState.ERROR,
-                ):
-                    return self.transition_to(SystemState.POWER_OFF, "Top-button power-off")
-                return False
-
             if (
                 TOP_STOP_LONG_MIN_MS <= hold_ms <= TOP_STOP_LONG_MAX_MS
-                and self.state == SystemState.NAV_RECORDING
                 and self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED)
             ):
                 self.stop_recording()
@@ -258,7 +237,27 @@ class NavigationStateMachine:
             return True
         if event_type == "BTN_BOTTOM_SHORT":
             return True
-        if event_type == "BTN_BOTTOM_LONG":
+        if event_type in ("BTN_BOTTOM_LONG", "BTN_BOTTOM_POWER_OFF"):
+            hold_ms = payload.get("hold_ms", 0)
+            if isinstance(hold_ms, bool) or not isinstance(hold_ms, int):
+                return False
+            if hold_ms >= self.POWER_OFF_HOLD_MIN_MS:
+                if self.state == SystemState.POWER_OFF:
+                    if hold_ms >= self.POWER_ON_HOLD_MIN_MS:
+                        return self.transition_to(SystemState.POWER_ON, "Wake from power-off")
+                    return False
+                if self.state not in (
+                    SystemState.MAIN_MENU,
+                    SystemState.NAV_RECORDING,
+                    SystemState.SETTINGS,
+                    SystemState.ERROR,
+                ):
+                    return False
+                if self.nav_substate in (NavSubState.RECORDING, NavSubState.PAUSED):
+                    self.stop_recording()
+                return self.transition_to(SystemState.POWER_OFF, "Bottom-button power-off")
+            if event_type == "BTN_BOTTOM_POWER_OFF":
+                return False
             if self.state in (SystemState.POWER_ON, SystemState.POWER_OFF):
                 return False
             if self.state == SystemState.NAV_RECORDING:

@@ -400,12 +400,15 @@ def route_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> RouteResu
     ev_name = guarded.event.event_type.name
     if ev_name == "BTN_TOP_LONG":
         hold_ms = guarded.event.payload["hold_ms"]
-        if hold_ms >= POWER_OFF_HOLD_MIN_MS:
-            cmd_type = "BTN_TOP_POWER_OFF"
-        elif hold_ms <= TOP_STOP_LONG_MAX_MS:
+        if hold_ms <= TOP_STOP_LONG_MAX_MS:
             cmd_type = "STOP_RECORD"
         else:
             cmd_type = "BTN_TOP_LONG"
+    elif (
+        ev_name == "BTN_BOTTOM_LONG"
+        and guarded.event.payload["hold_ms"] >= POWER_OFF_HOLD_MIN_MS
+    ):
+        cmd_type = "BTN_BOTTOM_POWER_OFF"
     else:
         cmd_type = UI_TO_CORE_COMMAND_MAP.get(ev_name, ev_name)
     return RouteResult(

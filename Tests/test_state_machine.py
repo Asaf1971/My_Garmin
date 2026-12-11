@@ -412,6 +412,29 @@ class NavigationStateMachineTests(unittest.TestCase):
         self.assertEqual(machine.state, SystemState.NAV_RECORDING)
         self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
 
+    def test_top_long_outside_stop_range_never_powers_off_or_wakes(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        machine.transition_to(SystemState.NAV_RECORDING)
+        machine.toggle_record_or_pause(10)
+        for hold_ms in (3000, 3999, 4000, 5000):
+            with self.subTest(hold_ms=hold_ms):
+                machine.handle_event("BTN_TOP_LONG", {"hold_ms": hold_ms})
+                self.assertEqual(machine.state, SystemState.NAV_RECORDING)
+                self.assertEqual(machine.nav_substate, NavSubState.RECORDING)
+        self.assertFalse(machine.handle_event("BTN_TOP_POWER_OFF", {"hold_ms": 4000}))
+        machine.state = SystemState.POWER_OFF
+        machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000})
+        self.assertEqual(machine.state, SystemState.POWER_OFF)
+
+    def test_bottom_power_command_requires_valid_threshold(self):
+        machine = NavigationStateMachine()
+        machine.transition_to(SystemState.MAIN_MENU)
+        for hold_ms in (None, True, 3999):
+            with self.subTest(hold_ms=hold_ms):
+                self.assertFalse(machine.handle_event("BTN_BOTTOM_POWER_OFF", {"hold_ms": hold_ms}))
+                self.assertEqual(machine.state, SystemState.MAIN_MENU)
+
     def test_bl11_tier_two_stops_closes_and_powers_off_from_active_nav(self):
         class FakeGpxRecorder:
             def __init__(self):
@@ -421,7 +444,7 @@ class NavigationStateMachineTests(unittest.TestCase):
                 self.closed = True
 
         for substate in (NavSubState.RECORDING, NavSubState.PAUSED):
-            for event_type in ("BTN_TOP_POWER_OFF", "BTN_TOP_LONG"):
+            for event_type in ("BTN_BOTTOM_POWER_OFF", "BTN_BOTTOM_LONG"):
                 with self.subTest(substate=substate, event_type=event_type):
                     machine = NavigationStateMachine()
                     machine.transition_to(SystemState.MAIN_MENU)
@@ -434,7 +457,7 @@ class NavigationStateMachineTests(unittest.TestCase):
                     machine.gpx_recorder = recorder
                     initial_session = machine.session_counter
 
-                    payload = {"hold_ms": 4000} if event_type == "BTN_TOP_LONG" else {}
+                    payload = {"hold_ms": 4000}
                     self.assertTrue(machine.handle_event(event_type, payload))
                     self.assertTrue(recorder.closed)
                     self.assertEqual(machine.session_counter, initial_session + 1)
@@ -456,7 +479,7 @@ class NavigationStateMachineTests(unittest.TestCase):
                             machine.handle_event("TOGGLE_RECORD")
                         machine.recorded_points = [10]
 
-                    self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
+                    self.assertTrue(machine.handle_event("BTN_BOTTOM_LONG", {"hold_ms": 4000}))
                     self.assertEqual(machine.state, SystemState.POWER_OFF)
                     if substate in (NavSubState.RECORDING, NavSubState.PAUSED):
                         self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
@@ -467,8 +490,10 @@ class NavigationStateMachineTests(unittest.TestCase):
             with self.subTest(state=state):
                 machine = NavigationStateMachine()
                 machine.state = state
-                self.assertFalse(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
+                machine.nav_substate = NavSubState.PAUSED
+                self.assertFalse(machine.handle_event("BTN_BOTTOM_LONG", {"hold_ms": 4000}))
                 self.assertEqual(machine.state, state)
+                self.assertEqual(machine.nav_substate, NavSubState.PAUSED)
 
     def test_bl11_tier_two_wakes_from_power_off_to_power_on(self):
         machine = NavigationStateMachine()
@@ -476,7 +501,7 @@ class NavigationStateMachineTests(unittest.TestCase):
         machine.boot_elapsed_sec = 99.0
         machine.error_message = "old error"
 
-        self.assertTrue(machine.handle_event("BTN_TOP_LONG", {"hold_ms": 4000}))
+        self.assertTrue(machine.handle_event("BTN_BOTTOM_LONG", {"hold_ms": 4000}))
         self.assertEqual(machine.state, SystemState.POWER_ON)
         self.assertEqual(machine.boot_elapsed_sec, 0.0)
         self.assertEqual(machine.error_message, "")

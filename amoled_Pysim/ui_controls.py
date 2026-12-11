@@ -513,25 +513,13 @@ class UiControls:
             raise ValueError("duration_ms must be a non-negative integer")
 
         event_type: UiEventType | None = None
-        event_hold_ms = duration_ms
         if button == "TOP":
-            if (
-                state_machine.state.value == "POWER_OFF"
-                and duration_ms >= POWER_ON_HOLD_MIN_MS
-            ):
-                event_type = UiEventType.BTN_TOP_LONG
-                event_hold_ms = POWER_ON_HOLD_MIN_MS
-            elif state_machine.state.value == "POWER_OFF":
+            if state_machine.state.value in ("POWER_ON", "POWER_OFF"):
                 return False
-            elif TOP_SHORT_MIN_MS <= duration_ms <= TOP_SHORT_MAX_MS:
+            if TOP_SHORT_MIN_MS <= duration_ms <= TOP_SHORT_MAX_MS:
                 event_type = UiEventType.BTN_TOP_SHORT
             elif duration_ms >= TOP_STOP_LONG_MIN_MS:
                 event_type = UiEventType.BTN_TOP_LONG
-                event_hold_ms = (
-                    POWER_OFF_HOLD_MIN_MS
-                    if duration_ms >= POWER_OFF_HOLD_MIN_MS
-                    else TOP_STOP_LONG_MIN_MS
-                )
         elif duration_ms >= BOTTOM_LONG_PRESS_MIN_MS:
             event_type = UiEventType.BTN_BOTTOM_LONG
         elif BOTTOM_SHORT_MIN_MS <= duration_ms <= BOTTOM_SHORT_MAX_MS:
@@ -558,7 +546,7 @@ class UiControls:
         else:
             payload = {
                 "timestamp_ms": timestamp_ms,
-                "hold_ms": event_hold_ms,
+                "hold_ms": TOP_STOP_LONG_MIN_MS if button == "TOP" else duration_ms,
             }
         event = UiEvent(event_type, timestamp_ms=timestamp_ms, payload=payload)
         route = route_ui_event(event, current_state=state_machine.state.value)
@@ -675,19 +663,6 @@ class UiControls:
     ) -> bool:
         handled = False
         if button == "TOP":
-            if state_machine.state.value == "POWER_OFF":
-                if elapsed_ms >= POWER_ON_HOLD_MIN_MS and not hold.stage_two_triggered:
-                    handled = self.handle_button_press(
-                        button,
-                        POWER_ON_HOLD_MIN_MS,
-                        state_machine,
-                        point_idx=point_idx,
-                        timestamp_ms=timestamp_ms,
-                    )
-                    hold.stage_two_triggered = True
-                    hold.long_action_triggered = True
-                return handled
-
             if elapsed_ms >= TOP_STOP_LONG_MIN_MS and not hold.stage_one_triggered:
                 handled = self.handle_button_press(
                     button,
@@ -698,26 +673,37 @@ class UiControls:
                 ) or handled
                 hold.stage_one_triggered = True
                 hold.long_action_triggered = True
-            if elapsed_ms >= POWER_OFF_HOLD_MIN_MS and not hold.stage_two_triggered:
+        else:
+            power_threshold = (
+                POWER_ON_HOLD_MIN_MS
+                if state_machine.state.value == "POWER_OFF"
+                else POWER_OFF_HOLD_MIN_MS
+            )
+            if elapsed_ms >= power_threshold and not hold.stage_two_triggered:
                 handled = self.handle_button_press(
                     button,
-                    POWER_OFF_HOLD_MIN_MS,
+                    elapsed_ms,
                     state_machine,
                     point_idx=point_idx,
                     timestamp_ms=timestamp_ms,
-                ) or handled
+                )
                 hold.stage_two_triggered = True
                 hold.long_action_triggered = True
-        elif elapsed_ms >= BOTTOM_LONG_PRESS_MIN_MS and not hold.stage_two_triggered:
-            handled = self.handle_button_press(
-                button,
-                BOTTOM_LONG_PRESS_MIN_MS,
-                state_machine,
-                point_idx=point_idx,
-                timestamp_ms=timestamp_ms,
-            )
-            hold.stage_two_triggered = True
-            hold.long_action_triggered = True
+            elif (
+                elapsed_ms >= BOTTOM_LONG_PRESS_MIN_MS
+                and not hold.stage_one_triggered
+                and not hold.stage_two_triggered
+                and state_machine.state.value != "POWER_OFF"
+            ):
+                handled = self.handle_button_press(
+                    button,
+                    BOTTOM_LONG_PRESS_MIN_MS,
+                    state_machine,
+                    point_idx=point_idx,
+                    timestamp_ms=timestamp_ms,
+                )
+                hold.stage_one_triggered = True
+                hold.long_action_triggered = True
         return handled
 
     def handle_pointer_down(self, position: tuple[int, int]) -> UiControlAction:

@@ -42,7 +42,7 @@ def _draw_power_off_controller(pygame_module, screen) -> None:
     small_font = pygame_module.font.Font(None, 19)
     screen.blit(font.render("DEVICE POWERED OFF", True, (230, 238, 250)), (28, 30))
     screen.blit(
-        small_font.render("Hold Up for 4000ms to wake", True, (150, 195, 255)),
+        small_font.render("Hold Down for 4000ms to wake", True, (150, 195, 255)),
         (28, 74),
     )
     screen.blit(
@@ -178,7 +178,7 @@ def main() -> None:
                     f"POWER_OFF | Step {step_num}/{TOTAL_STEPS} | "
                     f"idx={scheduler.route_index} | {scheduler.map_orientation.value} | "
                     f"REC={scheduler.state_machine.nav_substate.value} | "
-                    "Hold Up >=4000ms to wake | Esc: close demo"
+                    "Hold Down >=4000ms to wake | Esc: close demo"
                 )
                 pygame.display.flip()
                 continue

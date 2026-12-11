@@ -307,12 +307,29 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
             (2999, "STOP_RECORD"),
             (3000, "BTN_TOP_LONG"),
             (3999, "BTN_TOP_LONG"),
-            (4000, "BTN_TOP_POWER_OFF"),
+            (4000, "BTN_TOP_LONG"),
+            (5000, "BTN_TOP_LONG"),
         ):
             with self.subTest(hold_ms=hold_ms):
                 result = comm.route_ui_event(
                     make_event(
                         comm.UiEventType.BTN_TOP_LONG,
+                        {"timestamp_ms": 20, "hold_ms": hold_ms},
+                    )
+                )
+                self.assertEqual(result.status, comm.RouteStatus.ROUTED)
+                self.assertEqual(result.command_type, expected_command)
+
+        for hold_ms, expected_command in (
+            (1500, "BTN_BOTTOM_LONG"),
+            (3999, "BTN_BOTTOM_LONG"),
+            (4000, "BTN_BOTTOM_POWER_OFF"),
+            (5000, "BTN_BOTTOM_POWER_OFF"),
+        ):
+            with self.subTest(hold_ms=hold_ms):
+                result = comm.route_ui_event(
+                    make_event(
+                        comm.UiEventType.BTN_BOTTOM_LONG,
                         {"timestamp_ms": 20, "hold_ms": hold_ms},
                     )
                 )

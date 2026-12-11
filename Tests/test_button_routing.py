@@ -101,12 +101,12 @@ class ButtonRoutingTests(unittest.TestCase):
 
         scheduler.update_button_state("TOP", True, 3999)
         self.assertEqual(machine.state, SystemState.NAV_RECORDING)
-        self.assertTrue(scheduler.update_button_state("TOP", True, 4000))
-        self.assertEqual(machine.state, SystemState.POWER_OFF)
+        self.assertFalse(scheduler.update_button_state("TOP", True, 4000))
+        self.assertEqual(machine.state, SystemState.NAV_RECORDING)
         self.assertEqual(machine.session_counter, initial_session + 1)
 
         self.assertFalse(scheduler.update_button_state("TOP", False, 4100))
-        self.assertEqual(machine.state, SystemState.POWER_OFF)
+        self.assertEqual(machine.state, SystemState.NAV_RECORDING)
         self.assertEqual(machine.session_counter, initial_session + 1)
 
     def test_bottom_long_threshold_fires_while_held_and_release_does_not_toggle_back(self):
@@ -128,18 +128,43 @@ class ButtonRoutingTests(unittest.TestCase):
         scheduler.update_button_state("BOTTOM", False, 3550)
         self.assertEqual(machine.state, SystemState.NAV_RECORDING)
 
+    def test_bottom_hold_reaches_power_off_after_menu_stage_without_repeating(self):
+        scheduler = make_navigation_scheduler(NavSubState.RECORDING)
+        machine = scheduler.state_machine
+        initial_session = machine.session_counter
+        scheduler.update_button_state("BOTTOM", True, 0)
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 1500))
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertFalse(scheduler.update_button_state("BOTTOM", True, 3999))
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 4000))
+        self.assertEqual(machine.state, SystemState.POWER_OFF)
+        self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
+        self.assertEqual(machine.session_counter, initial_session + 1)
+        self.assertFalse(scheduler.update_button_state("BOTTOM", False, 4100))
+        self.assertEqual(machine.state, SystemState.POWER_OFF)
+
+    def test_bottom_hold_skipping_menu_threshold_powers_off_without_menu_transition(self):
+        scheduler = make_navigation_scheduler()
+        machine = scheduler.state_machine
+        scheduler.update_button_state("BOTTOM", True, 0)
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 4000))
+        self.assertEqual(machine.state, SystemState.POWER_OFF)
+        self.assertEqual(machine.prev_state, SystemState.NAV_RECORDING)
+        self.assertFalse(scheduler.update_button_state("BOTTOM", False, 4100))
+        self.assertEqual(machine.state, SystemState.POWER_OFF)
+
     def test_wake_threshold_fires_while_held_at_four_seconds(self):
         scheduler = make_navigation_scheduler()
         machine = scheduler.state_machine
-        self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(machine.state, SystemState.POWER_OFF)
 
-        scheduler.update_button_state("TOP", True, 5000)
-        scheduler.update_button_state("TOP", True, 8999)
+        scheduler.update_button_state("BOTTOM", True, 5000)
+        scheduler.update_button_state("BOTTOM", True, 8999)
         self.assertEqual(machine.state, SystemState.POWER_OFF)
-        self.assertTrue(scheduler.update_button_state("TOP", True, 9000))
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 9000))
         self.assertEqual(machine.state, SystemState.POWER_ON)
-        scheduler.update_button_state("TOP", False, 9010)
+        scheduler.update_button_state("BOTTOM", False, 9010)
         self.assertEqual(machine.state, SystemState.POWER_ON)
 
     def test_short_action_is_dispatched_on_release_only(self):
@@ -151,7 +176,7 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertTrue(scheduler.update_button_state("TOP", False, 350))
         self.assertEqual(machine.nav_substate, NavSubState.RECORDING)
 
-    def test_top_power_off_saves_recording_and_wake_uses_four_seconds(self):
+    def test_bottom_power_off_saves_recording_and_wake_uses_four_seconds(self):
         class FakeRecorder:
             closed = False
 
@@ -161,14 +186,16 @@ class ButtonRoutingTests(unittest.TestCase):
         scheduler = make_navigation_scheduler(NavSubState.PAUSED)
         recorder = FakeRecorder()
         scheduler.state_machine.gpx_recorder = recorder
-        self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(scheduler.state_machine.state, SystemState.POWER_OFF)
         self.assertEqual(scheduler.state_machine.nav_substate, NavSubState.IDLE_NAV)
         self.assertTrue(recorder.closed)
 
         self.assertFalse(scheduler.handle_button_press("TOP", 3000))
+        self.assertFalse(scheduler.handle_button_press("TOP", 4000))
+        self.assertFalse(scheduler.handle_button_press("BOTTOM", 3999))
         self.assertEqual(scheduler.state_machine.state, SystemState.POWER_OFF)
-        self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(scheduler.state_machine.state, SystemState.POWER_ON)
 
     def test_bottom_routing_short_is_reserved_and_long_toggles_menu_and_navigation(self):
@@ -181,6 +208,8 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertEqual(scheduler.state_machine.state, SystemState.MAIN_MENU)
         self.assertTrue(scheduler.handle_button_press("BOTTOM", 2000))
         self.assertEqual(scheduler.state_machine.state, SystemState.NAV_RECORDING)
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 3999))
+        self.assertEqual(scheduler.state_machine.state, SystemState.MAIN_MENU)
 
     def test_bottom_long_returns_from_settings_to_the_previous_active_screen(self):
         machine = NavigationStateMachine()
@@ -220,12 +249,13 @@ class ButtonRoutingTests(unittest.TestCase):
         scheduler = StepScheduler(state_machine=machine)
         self.assertFalse(scheduler.handle_button_press("TOP", 4000))
         self.assertFalse(scheduler.handle_button_press("BOTTOM", 1500))
+        self.assertFalse(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(machine.state, SystemState.POWER_ON)
 
         for power_level in (PowerLevel.LOW_POWER, PowerLevel.SAFE_MODE):
             scheduler = make_navigation_scheduler()
             scheduler.state_machine.power_level = power_level
-            self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+            self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
             self.assertEqual(scheduler.state_machine.state, SystemState.POWER_OFF)
 
     def test_power_off_saves_active_recording_from_menu_settings_and_error(self):
@@ -252,7 +282,7 @@ class ButtonRoutingTests(unittest.TestCase):
                 recorder = FakeRecorder()
                 machine.gpx_recorder = recorder
 
-                self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+                self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
                 self.assertEqual(machine.state, SystemState.POWER_OFF)
                 self.assertEqual(machine.nav_substate, NavSubState.IDLE_NAV)
                 self.assertTrue(recorder.closed)
@@ -295,7 +325,7 @@ class ButtonRoutingTests(unittest.TestCase):
         machine.transition_to(SystemState.POWER_OFF)
         scheduler = StepScheduler(state_machine=machine)
 
-        self.assertTrue(scheduler.handle_button_press("TOP", 4000))
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(machine.state, SystemState.POWER_ON)
         result = scheduler.run_step(dt_sec=1.0)
         self.assertEqual(result.system_state, SystemState.NAV_RECORDING)
