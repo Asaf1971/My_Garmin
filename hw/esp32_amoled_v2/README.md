@@ -1,9 +1,8 @@
 # ESP32-S3 AMOLED V2 bring-up
 
-This PlatformIO project is independent of the Python simulator. It is a
-**build-only starting point**. The default firmware is a simple USB serial
-test; the display and I2C test programs are separate and have not been
-validated on hardware.
+This PlatformIO project is independent of the Python simulator. The default
+environment is the isolated UDP test. The separate display and I2C test
+programs have not been validated on hardware.
 
 The generic ESP32-S3 board configuration assumes 16 MB QIO flash and 8 MB
 octal PSRAM. Waveshare documents 16 MB flash and 8 MB PSRAM, but verify the
@@ -15,16 +14,69 @@ Waveshare's Arduino examples specify at least 3.0.6. This skeleton does not
 include those examples or their V2 drivers. Choose and validate a compatible
 toolchain and V2-specific drivers before implementing peripherals.
 
-## Build only
+## Isolated one-way UDP test
+
+This separate firmware sends one JSON datagram per second to
+`192.168.1.89:5005`; it does not run the display or navigation code.
+`timestamp_ms` is milliseconds since boot (not wall-clock time) and wraps
+after approximately 49.7 days. `sent` means the local network stack accepted
+the packet, not that the desktop received it. Wi-Fi disconnects and socket
+errors are logged and do not stop the loop; sequence numbers also advance on
+skipped sends.
+
+On the desktop at `192.168.1.89`, from the repository root, start the listener:
+
+```powershell
+py -3 amoled_Pysim\amoled_udp_listener.py
+```
+
+In another PowerShell terminal, configure and build the sender (replace the
+two placeholders in the opened file with your Wi-Fi credentials):
+
+```powershell
+Copy-Item hw\esp32_amoled_v2\src\Tests\udp_test_wifi.example.h hw\esp32_amoled_v2\src\Tests\udp_test_wifi.h
+notepad hw\esp32_amoled_v2\src\Tests\udp_test_wifi.h
+$Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
+& $Pio run -d hw\esp32_amoled_v2 -e amoled_udp_test -j 1
+```
+
+The example header is a template, not the configuration itself. Copy it to
+`udp_test_wifi.h` before building the UDP environment. In VS Code, select the
+`amoled_udp_test` environment when building or uploading the sender; the
+`esp32_amoled_v2` environment builds the separate display firmware.
+
+The local credential file is git-ignored; do not commit or share it. The
+compiled firmware also contains the credentials; keep build artifacts private. The
+sender's target address, port and interval are constants in
+`src/Tests/amoled_udp_test.cpp`. The listener defaults to port 5005; use
+`--port 5006` to change it and update the sender to match. Both devices must
+be on a mutually reachable Wi-Fi network; allow inbound UDP on that port in
+the desktop firewall if necessary.
+
+Uploading replaces board firmware and may overwrite flash data. First follow
+the identification, backup and recovery precautions below; upload only when
+you have verified recovery and intend to replace the current firmware. With
+the board's identified port substituted for `COMx`, run:
+
+```powershell
+$Port = "COMx"
+& $Pio run -d hw\esp32_amoled_v2 -e amoled_udp_test -t upload --upload-port $Port
+& $Pio device monitor -d hw\esp32_amoled_v2 --port $Port --baud 115200
+```
+
+Check the serial monitor for `seq` and `status`, and the desktop terminal for
+the matching message and sender address. Stop the listener with Ctrl+C.
+
+## Build the display firmware only
 
 From the repository root, using the existing PlatformIO Core installation:
 
 ```powershell
 $Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
-& $Pio run -d hw\esp32_amoled_v2 -j 1
+& $Pio run -d hw\esp32_amoled_v2 -e esp32_amoled_v2 -j 1
 ```
 
-`pio run` builds `src/simple_test.cpp` and produces
+This command builds `src/main.cpp` and `src/osm_single_tile.cpp` and produces
 `.pio/build/esp32_amoled_v2/firmware.bin`. It does not upload, erase, or
 write to the board.
 
