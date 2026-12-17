@@ -113,6 +113,7 @@ class DisplayFrame:
     rider_position: tuple[float, float]
     active_tiles: tuple[tuple[int, int, int], ...]
     hud: HudLayout
+    show_rider: bool = True
 
     @property
     def orientation_control(self) -> ControlBounds:
@@ -136,6 +137,7 @@ class DisplayRenderer:
         tile_dir: Path | str | None = None,
         mode: Literal["pygame", "hardware"] = "pygame",
         hardware_sink: Callable[[DisplayFrame], object] | None = None,
+        rider_color: tuple[int, int, int] = (65, 230, 160),
     ):
         if mode not in ("pygame", "hardware"):
             raise ValueError("mode must be 'pygame' or 'hardware'")
@@ -147,6 +149,7 @@ class DisplayRenderer:
         self.on_settings_toggle = on_settings_toggle
         self.mode = mode
         self.hardware_sink = hardware_sink
+        self.rider_color = rider_color
         self.tile_dir = (
             Path(tile_dir)
             if tile_dir is not None
@@ -173,6 +176,7 @@ class DisplayRenderer:
         *,
         route_points: Iterable[dict] = (),
         active_tiles: Iterable[tuple[int, int, int]] = (),
+        show_rider: bool = True,
     ) -> DisplayFrame:
         center = (self.width / 2.0, self.height / 2.0)
         zoom_idx = nav_core.zoom_level_to_idx(snapshot.zoom)
@@ -240,6 +244,7 @@ class DisplayRenderer:
             rider_position=(rider_x, rider_y),
             active_tiles=tuple(active_tiles),
             hud=_build_hud_layout(snapshot, self.width, self.height),
+            show_rider=show_rider,
         )
         self._last_frame = frame
         if self.mode == "hardware" and self.hardware_sink is not None:
@@ -408,18 +413,19 @@ class DisplayRenderer:
             if len(route_points) > 1:
                 pygame.draw.lines(surface, (66, 164, 220), False, route_points, 3)
 
-            cx, cy = (int(frame.rider_position[0]), int(frame.rider_position[1]))
-            pygame.draw.circle(surface, (12, 18, 24), (cx, cy), 10)
-            pygame.draw.circle(surface, (65, 230, 160), (cx, cy), 7)
-            pygame.draw.circle(surface, (255, 255, 255), (cx, cy), 2)
-            heading = (
-                0.0
-                if frame.snapshot.map_orientation == MapOrientation.HEAD_UP.value
-                else frame.snapshot.heading_deg
-            )
-            heading_rad = math.radians(heading)
-            tip = (cx + math.sin(heading_rad) * 16, cy - math.cos(heading_rad) * 16)
-            pygame.draw.line(surface, (255, 255, 255), (cx, cy), tip, 3)
+            if frame.show_rider:
+                cx, cy = (int(frame.rider_position[0]), int(frame.rider_position[1]))
+                pygame.draw.circle(surface, (12, 18, 24), (cx, cy), 10)
+                pygame.draw.circle(surface, self.rider_color, (cx, cy), 7)
+                pygame.draw.circle(surface, (255, 255, 255), (cx, cy), 2)
+                heading = (
+                    0.0
+                    if frame.snapshot.map_orientation == MapOrientation.HEAD_UP.value
+                    else frame.snapshot.heading_deg
+                )
+                heading_rad = math.radians(heading)
+                tip = (cx + math.sin(heading_rad) * 16, cy - math.cos(heading_rad) * 16)
+                pygame.draw.line(surface, (255, 255, 255), (cx, cy), tip, 3)
         finally:
             surface.set_clip(previous_clip)
 

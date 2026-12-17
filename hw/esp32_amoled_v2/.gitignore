@@ -1,3 +1,4 @@
 .pio/
 *.bin
 src/Tests/udp_test_wifi.h
+src/navigation/imoled_config.h

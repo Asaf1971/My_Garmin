@@ -1,0 +1,144 @@
+import io
+import json
+import subprocess
+import unittest
+from datetime import datetime, timezone
+from unittest.mock import Mock, patch
+
+from cpp_core_parity import compare_core, compare_tiles
+
+
+class CompareCoreTests(unittest.TestCase):
+    def test_tile_parity_handles_pan_orientation_cache_hits_and_zoom(self):
+        try:
+            exe = compare_core.find_executable(None)
+        except FileNotFoundError:
+            self.skipTest("C++ parity executable has not been built")
+
+        point = {
+            "lat": 32.0, "lon": 35.0, "ele": 10.0,
+            "speed_mps": 0.0, "bearing_deg": 0.0,
+        }
+        ticks = list(compare_tiles.track_ticks([point] * 8))
+        for request in ticks:
+            request.update(
+                zoom_level=16, map_orientation="NORTH_UP",
+                pan_active=False, pan_x=0.0, pan_y=0.0, viewport_width=368,
+            )
+        ticks[2].update(pan_active=True, pan_x=500.0, pan_y=-350.0)
+        ticks[3].update(pan_active=False, pan_x=500.0, pan_y=-350.0)
+        ticks[4].update(pan_active=True, pan_x=500.0, pan_y=-350.0, bearing_deg=810.0)
+        ticks[5].update(
+            pan_active=True, pan_x=500.0, pan_y=-350.0,
+            bearing_deg=-270.0, map_orientation="HEAD_UP",
+        )
+        ticks[6].update(zoom_level=11, has_sample=False)
+        ticks[7].update(zoom_level=11, has_sample=False)
+
+        output = io.StringIO()
+        self.assertEqual(compare_tiles.compare_ticks(ticks, exe, output), 0, output.getvalue())
+        reports = [json.loads(line) for line in output.getvalue().splitlines()[:-1]]
+        self.assertEqual(reports[1]["loads"], [])
+        self.assertEqual(reports[1]["evictions"], [])
+        self.assertNotEqual(reports[0]["center"], reports[2]["center"])
+        self.assertTrue(reports[2]["loads"])
+        self.assertTrue(reports[2]["evictions"])
+        self.assertEqual(reports[0]["center"], reports[3]["center"])
+        self.assertNotEqual(reports[4]["active_tiles"], reports[5]["active_tiles"])
+        self.assertTrue(reports[6]["replacement"])
+        self.assertEqual(reports[7]["loads"], [])
+        self.assertEqual(reports[7]["evictions"], [])
+
+    def test_tile_comparison_reports_step_input_and_exact_difference(self):
+        try:
+            exe = compare_core.find_executable(None)
+        except FileNotFoundError:
+            self.skipTest("C++ parity executable has not been built")
+
+        point = {
+            "lat": 32.0, "lon": 35.0, "ele": 10.0,
+            "speed_mps": 0.0, "bearing_deg": 0.0,
+        }
+        request = next(compare_tiles.track_ticks([point]))
+        original_step = compare_tiles.python_step
+
+        def altered_python_step(engine, tick):
+            result = original_step(engine, tick)
+            result["active_tiles"][0][1] += 100
+            return result
+
+        output = io.StringIO()
+        with patch.object(compare_tiles, "python_step", side_effect=altered_python_step):
+            self.assertEqual(compare_tiles.compare_ticks([request], exe, output), 1)
+        report = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(report["step"], 0)
+        self.assertEqual(report["input"], request)
+        self.assertEqual(report["differences"]["center"]["python"][1], 100)
+        self.assertEqual(report["differences"]["center"]["cpp"][1], 0)
+
+    def test_cpp_output_preserves_coordinate_precision(self):
+        try:
+            exe = compare_core.find_executable(None)
+        except FileNotFoundError:
+            self.skipTest("C++ parity executable has not been built")
+
+        requests = [
+            {"command": "init", "route": [], "zoom_level": 14},
+            {
+                "command": "step",
+                "dt_sec": 1.0,
+                "sim_time_sec": 1.0,
+                "lat": 32.763734,
+                "lon": 35.221716,
+            },
+            {"command": "shutdown"},
+        ]
+        result = subprocess.run(
+            [str(exe)],
+            input="".join(json.dumps(request) + "\n" for request in requests),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        response = json.loads(result.stdout.splitlines()[1])
+        for field in ("lat", "lon"):
+            self.assertEqual(response[field], requests[1][field])
+            self.assertEqual(response["snapshot"][field], requests[1][field])
+
+    def test_timed_route_is_sent_as_step_data(self):
+        point = {
+            "lat": 32.1,
+            "lon": 34.2,
+            "ele": 12.0,
+            "speed_mps": 3.0,
+            "bearing_deg": 45.0,
+            "time": datetime(2026, 12, 16, tzinfo=timezone.utc),
+        }
+        process = Mock()
+        process.stdout = io.StringIO(
+            '{"type":"ready"}\n'
+            '{"type":"step","gps_status":"FIX","lat":32.1,"lon":34.2}\n'
+        )
+        process.poll.return_value = None
+
+        with (
+            patch.object(compare_core, "find_executable"),
+            patch.object(compare_core, "load_route", return_value=[point]),
+            patch.object(compare_core.subprocess, "Popen", return_value=process),
+            patch.object(compare_core, "python_step", return_value={}),
+            patch.object(compare_core, "compare_step", return_value=[]),
+            patch("sys.argv", ["compare_core.py", "--steps", "1"]),
+            patch("sys.stdout", new_callable=io.StringIO),
+        ):
+            self.assertEqual(compare_core.main(), 0)
+
+        requests = [json.loads(call.args[0]) for call in process.stdin.write.call_args_list]
+        self.assertEqual(requests[0]["command"], "init")
+        self.assertEqual(requests[1]["command"], "step")
+        for field in ("lat", "lon", "ele", "speed_mps", "bearing_deg"):
+            self.assertEqual(requests[1][field], point[field])
+        self.assertEqual(requests[2]["command"], "shutdown")
+
+
+if __name__ == "__main__":
+    unittest.main()

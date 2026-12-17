@@ -2,5 +2,6 @@
     "python-envs.defaultEnvManager": "ms-python.python:venv",
     "python.analysis.extraPaths": [
         "./amoled_Pysim"
-    ]
+    ],
+    "cmake.sourceDirectory": "C:/Users/yakty/OneDrive/garmin_amoled_project/cpp_core_parity"
 }
