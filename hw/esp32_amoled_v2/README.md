@@ -72,6 +72,68 @@ than slowing the planned motion. Reset the board to repeat.
 
 ## Navigation playback and desktop display
 
+### Standalone hardware navigation + local rendering
+
+The `navigation_render` PlatformIO environment bundles the C++ navigation
+core (`comm_and_io`, `nav_core`, and `state_machine`) with the on-device OSM
+renderer, 32-tile pinned LRU PSRAM cache, Wi-Fi GPS ingress, CST820 touch-pan
+input, and SD task logger. It compiles those shared core sources directly from
+`cpp_core_parity` through `navigation_render_build.py`; the source filter
+selects one firmware `main.cpp` and does not link the hybrid snapshot app or
+the GPX-reader demo, avoiding duplicate entry points.
+
+The required app sources are:
+
+- `src/navigation_render/main.cpp`
+- `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
+- `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
+- `cpp_core_parity/comm_and_io.cpp` and `.h`
+- `cpp_core_parity/nav_core.cpp` and `.h`
+- `cpp_core_parity/state_machine.cpp` and `.h`
+- `src/navigation/imoled_config.h` (private local Wi-Fi/UDP settings)
+- `navigation_render_build.py` and the `navigation_render` PlatformIO target
+
+Create `imoled_config.h` from `src/navigation/imoled_config.example.h` if
+needed, then set the board's Wi-Fi credentials and UDP port. Keep the
+configured header and resulting firmware private. Build and flash from the
+repository root:
+
+```powershell
+$Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
+& $Pio run -d hw\esp32_amoled_v2 -e navigation_render
+& $Pio run -d hw\esp32_amoled_v2 -e navigation_render -t upload
+& $Pio device monitor -d hw\esp32_amoled_v2 -b 115200
+```
+
+The board receives GPS fixes only. Send `track01.gpx` from another terminal,
+substituting the board IP and using the same port configured in
+`imoled_config.h`:
+
+```powershell
+.\.venv\Scripts\python.exe amoled_Pysim\track_gps_udp.py --board-ip 192.168.1.198 --port 5005
+```
+
+The Python sender runs at 2 Hz and sends checksummed GPS-only NMEA RMC
+datagrams; there are no navigation snapshots or tile IDs on this UDP path.
+Firmware derives its frame render set from the current view, capped at 16
+tiles, and holds decoded tiles in its 32-tile PSRAM LRU. SD tiles may be
+256x256 PNG or 131,072-byte little-endian RGB565 BIN files under
+`/map_tiles/z/x/y` or `/tiles/z/x/y`.
+
+Drag a finger on the map to pan. USB serial commands are line-based:
+`c` recenters, `z(0)` through `z(5)` select zoom 11 through 16, `H` selects
+head-up, and `N` selects north-up. These commands and touch pan are routed
+through `NavigationStateMachine`; zoom bounds use `ZOOM_MIN_LEVEL` and
+`ZOOM_MAX_LEVEL`. `q` writes the current run log immediately. Otherwise the
+firmware closes a run after 1.5 seconds without GPS packets. It appends
+per-task count/total/average/maximum execution times and PSRAM usage as a
+percentage of 8 MiB to `/navigation_task_log.csv` on the SD card.
+
+The firmware fails startup if display/SD initialization or the minimum PSRAM
+allocation fails. Validate touch coordinate calibration, actual SD tile
+coverage and logging on the physical board; desktop builds cannot prove those
+hardware behaviors.
+
 ### Hybrid desktop-to-AMOLED test
 
 The `hybrid_amoled` target is hardware-unverified. It includes `comm_and_io`,

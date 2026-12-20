@@ -40,6 +40,7 @@ HARNESS = r"""
 #include "nav_core.h"
 #include "step_schedular.h"
 #include "geometry.h"
+#include "render_selection.h"
 #include "tile_cache.h"
 #include <cstdlib>
 #include <iomanip>
@@ -183,6 +184,33 @@ int main() {
             s.pan_active=p[6]=="1"; s.pan_offset_px={{num(p[7]),num(p[8])}};
             auto g=hybrid_map::geometry(s);
             std::cout << g.centerX << '|' << g.centerY;
+        } else if (p[0] == "V") {
+            RenderSnapshot s;
+            s.lat=num(p[1]); s.lon=num(p[2]); s.zoom=int(num(p[3]));
+            s.heading_deg=num(p[4]); s.map_orientation=p[5];
+            s.pan_active=p[6]=="1"; s.pan_offset_px={{num(p[7]),num(p[8])}};
+            auto g=hybrid_map::geometry(s);
+            std::vector<hybrid_map::CacheKey> selected;
+            bool ok=nav_render::select_render_tiles(s,g,selected,16);
+            unsigned gaps=0;
+            float centerX=static_cast<float>((g.tileX-g.centerX)*hybrid_map::kTileSize);
+            float centerY=static_cast<float>((g.tileY-g.centerY)*hybrid_map::kTileSize);
+            float dxX=static_cast<float>(g.cosine*g.scale);
+            float dxY=static_cast<float>(g.sine*g.scale);
+            for (int y=0;y<hybrid_map::kHeight;++y) {
+                float sy=static_cast<float>(y-hybrid_map::kHeight/2);
+                float rowX=centerX-dxY*sy;
+                float rowY=centerY+dxX*sy;
+                for (int x=0;x<hybrid_map::kWidth;++x) {
+                    float sx=static_cast<float>(x-hybrid_map::kWidth/2);
+                    auto pixel=hybrid_map::tilePixel(rowX+dxX*sx,rowY+dxY*sx);
+                    int tx=g.centerX+pixel.dx, ty=g.centerY+pixel.dy;
+                    if (tx>=0 && ty>=0 && tx<(1<<s.zoom) && ty<(1<<s.zoom) &&
+                        std::find(selected.begin(),selected.end(),
+                                  hybrid_map::CacheKey{s.zoom,tx,ty})==selected.end()) ++gaps;
+                }
+            }
+            std::cout << ok << '|' << (selected.size()<=16) << '|' << gaps;
         } else if (p[0] == "J") {
             hybrid_map::TileCache<32> cache;
             bool hit=false;
@@ -209,6 +237,26 @@ int main() {
             int evicted=cache.acquire({14,2,0},pinned,hit);
             std::cout << hit_promoted << '|' << (blocked==-1) << '|'
                       << (evicted==b) << '|' << cache.evictions;
+        } else if (p[0] == "C") {
+            NavigationStateMachine machine;
+            machine.update(1.0);
+            bool entered=machine.transition_to(SystemState::NAV_RECORDING);
+            std::vector<double> pan={12.0,-8.0};
+            bool panned=machine.handle_event("PAN",&pan);
+            std::vector<double> zoom={16.0}, bad_zoom={17.0};
+            bool zoomed=machine.handle_event("SET_ZOOM_LEVEL",&zoom);
+            bool rejected_zoom=!machine.handle_event("SET_ZOOM_LEVEL",&bad_zoom);
+            std::vector<double> orientation={0.0};
+            bool oriented=machine.handle_event("SET_MAP_ORIENTATION",&orientation);
+            bool recentered=machine.handle_event("RECENTER") && !machine.pan_active;
+            std::cout << entered << '|' << panned << '|' << zoomed << '|'
+                      << rejected_zoom << '|' << oriented << '|' << recentered << '|'
+                      << machine.zoom_level << '|'
+                      << static_cast<int>(machine.map_orientation);
+        } else if (p[0] == "A") {
+            int zoom=-1;
+            bool accepted=zoom_level_from_test_index(int(num(p[1])),zoom);
+            std::cout << accepted << '|' << zoom;
         } else if (p[0] == "N") {
             UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
             UdpIngressResult result; std::string error;
@@ -263,6 +311,7 @@ def build_harness(directory):
     )
     with (directory / "CMakeLists.txt").open("a", encoding="utf-8") as cmake:
         cmake.write(f'target_include_directories(check PRIVATE [[{ROOT / "hw" / "esp32_amoled_v2" / "src" / "hybrid_amoled"}]])\n')
+        cmake.write(f'target_include_directories(check PRIVATE [[{ROOT / "hw" / "esp32_amoled_v2" / "src" / "navigation_render"}]])\n')
     subprocess.run(["cmake", "-S", str(directory), "-B", str(directory / "build")],
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run(["cmake", "--build", str(directory / "build"), "--config", "Release"],
@@ -355,6 +404,21 @@ def run():
             check("scheduler orientation and snapshot", "Q", [1, 1, 1, 1])
             check("cache skips pinned LRU", "J", [1, 1, 0])
             check("cache all pinned and LRU promotion", "I", [1, 1, 1, 1])
+            check("hardware state-machine controls", "C",
+                  [1, 1, 1, 1, 1, 1, 16, 1])
+            for index in range(-1, 7):
+                zoom = 11 + index if 0 <= index <= 5 else -1
+                check("hardware zoom index", f"A|{index}",
+                      [int(0 <= index <= 5), zoom])
+            for lat, lon, zoom, heading, orientation, pan, px, py in [
+                (32.750578, 35.243729, 14, 0, "NORTH_UP", 0, 0, 0),
+                (32.750578, 35.243729, 14, 73, "HEAD_UP", 0, 0, 0),
+                (32.750578, 35.243729, 14, 212, "HEAD_UP", 1, 320, -270),
+                (32.750578, 35.243729, 16, 315, "HEAD_UP", 1, -190, 310),
+            ]:
+                check("firmware viewport tile set",
+                      f"V|{lat}|{lon}|{zoom}|{heading}|{orientation}|{pan}|{px}|{py}",
+                      [1, 1, 0])
             for x, y, dx, dy, offset in [
                 (0, 0, 0, 0, 0), (255, 255, 0, 0, 65535),
                 (0, -1, 0, -1, 65280), (0, 256, 0, 1, 0),

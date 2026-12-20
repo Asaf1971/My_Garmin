@@ -112,7 +112,7 @@ class DisplayRendererTileTests(unittest.TestCase):
         self.assertIs(surface.set_clip.call_args_list[1].args[0], old_clip)
         renderer._draw_osm_map.assert_called_once_with(pygame_module, surface, frame)
         pygame_module.draw.lines.assert_called_once()
-        self.assertEqual(pygame_module.draw.circle.call_count, 3)
+        self.assertEqual(pygame_module.draw.circle.call_count, 2)
         draw_hud.assert_called_once_with(pygame_module, surface, frame)
 
     def test_loads_both_supported_tile_layouts_and_caches_surfaces(self):

@@ -93,10 +93,25 @@ bool NavigationStateMachine::handle_event(const std::string& event_type, const s
         return true;
     }
     if (event_type == "PAN") {
-        if (payload && payload->size() >= 2) apply_touch_pan((*payload)[0], (*payload)[1]);
+        if (!payload || payload->size() < 2 ||
+            !std::isfinite((*payload)[0]) || !std::isfinite((*payload)[1]) ||
+            std::abs(pan_offset_px[0] + (*payload)[0]) > 1e7 ||
+            std::abs(pan_offset_px[1] + (*payload)[1]) > 1e7) return false;
+        apply_touch_pan((*payload)[0], (*payload)[1]);
         return state == SystemState::NAV_RECORDING;
     }
     if (event_type == "RECENTER") { recenter_map(); return true; }
+    if (event_type == "SET_ZOOM_LEVEL" && payload && payload->size() == 1) {
+        const double value = payload->front();
+        if (!std::isfinite(value) || std::floor(value) != value ||
+            value < kZoomMinLevel || value > kZoomMaxLevel) return false;
+        return set_zoom_level(static_cast<int>(value));
+    }
+    if (event_type == "SET_MAP_ORIENTATION" && payload && payload->size() == 1) {
+        if ((*payload)[0] == 0.0) return set_map_orientation(MapOrientation::NORTH_UP);
+        if ((*payload)[0] == 1.0) return set_map_orientation(MapOrientation::HEAD_UP);
+        return false;
+    }
     if (event_type == "SET_BRIGHTNESS_PCT" && payload && !payload->empty()) {
         static const int levels[] = {5,20,40,60,80,100};
         int raw = static_cast<int>(std::round((*payload)[0]));
@@ -115,6 +130,21 @@ bool NavigationStateMachine::handle_event(const std::string& event_type, const s
     }
     if (event_type == "TRANSITION") return false;
     return false;
+}
+
+bool NavigationStateMachine::set_zoom_level(int zoom) {
+    if (state != SystemState::NAV_RECORDING ||
+        zoom < kZoomMinLevel || zoom > kZoomMaxLevel) return false;
+    zoom_level = zoom;
+    return true;
+}
+
+bool NavigationStateMachine::set_map_orientation(MapOrientation orientation) {
+    if (state != SystemState::NAV_RECORDING ||
+        (orientation != MapOrientation::HEAD_UP && orientation != MapOrientation::NORTH_UP))
+        return false;
+    map_orientation = orientation;
+    return true;
 }
 
 void NavigationStateMachine::toggle_record_or_pause(int point_idx) {
@@ -149,7 +179,9 @@ void NavigationStateMachine::on_new_track_sample(int point_idx) {
 }
 
 void NavigationStateMachine::apply_touch_pan(double dx, double dy) {
-    if (state != SystemState::NAV_RECORDING) return;
+    if (state != SystemState::NAV_RECORDING || !std::isfinite(dx) || !std::isfinite(dy) ||
+        std::abs(pan_offset_px[0] + dx) > 1e7 ||
+        std::abs(pan_offset_px[1] + dy) > 1e7) return;
     pan_active = true;
     pan_offset_px[0] += dx;
     pan_offset_px[1] += dy;

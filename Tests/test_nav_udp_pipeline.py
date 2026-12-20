@@ -212,6 +212,7 @@ class NavUdpPipelineTests(unittest.TestCase):
                     renderer.draw(surface, frame)
                     x, y = map(int, frame.rider_position)
                     self.assertEqual(tuple(surface.get_at((x + 5, y)))[:3], (30, 120, 255))
+                    self.assertEqual(tuple(surface.get_at((x + 10, y)))[:3], (255, 255, 255))
                     self.assertNotEqual((x, y), (SCREEN_W // 2, SCREEN_H // 2))
                     self.assertEqual(frame.active_tiles, ((3, 0, 0), (3, -1, 0)))
             message = parse_nav_datagram(packet(

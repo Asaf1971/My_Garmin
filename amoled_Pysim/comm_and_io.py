@@ -141,6 +141,16 @@ SAFE_MODE_BRIGHTNESS_PCT: int = 5
 ZOOM_MIN_LEVEL: int = 11
 ZOOM_MAX_LEVEL: int = 16
 
+
+def zoom_level_from_test_index(index: int) -> int:
+    """Map the hardware-test z(0..5) command to zoom levels 11..16."""
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError("zoom test index must be an integer")
+    if not 0 <= index <= ZOOM_MAX_LEVEL - ZOOM_MIN_LEVEL:
+        raise ValueError("zoom test index must be in 0..5")
+    return ZOOM_MIN_LEVEL + index
+
+
 LONG_PRESS_MIN_MS: int = 1000
 BOTTOM_LONG_PRESS_MIN_MS: int = 1500
 POWER_OFF_HOLD_MIN_MS: int = 4000
@@ -1005,7 +1015,7 @@ class UdpGpsBridge:
 class GpxStreamBridge:
     """מזרים נקודות מקובץ GPX דרך comm_and_io לפי קידום הזמן (sim_time_sec) של המתזמן."""
 
-    def __init__(self, points: list[dict[str, Any]], tick_seconds: float = 1.0, loop: bool = True):
+    def __init__(self, points: list[dict[str, Any]], tick_seconds: float = 0.5, loop: bool = True):
         self.points = list(points)
         self.tick_seconds = max(1e-3, float(tick_seconds))
         self.loop = bool(loop)
@@ -1131,6 +1141,23 @@ class GpsStreamMux:
             zoom_level=int(zoom_level),
             pan_offset_px=(float(pan_offset_px[0]), float(pan_offset_px[1])),
         )
+
+
+def create_live_gps_stream_mux(
+    host: str = "0.0.0.0",
+    port: int = 11123,
+) -> tuple[GpsStreamMux, UdpGpsBridge]:
+    """Start the Wi-Fi NMEA receiver and return its GPS-sample stream."""
+    try:
+        from .gps_udp_receiver import LiveGpsUdpReceiver
+    except ImportError:
+        from gps_udp_receiver import LiveGpsUdpReceiver
+
+    bridge = UdpGpsBridge(LiveGpsUdpReceiver(host=host, port=port))
+    bridge.start()
+    mux = GpsStreamMux(udp_bridge=bridge)
+    mux.set_live_gps(True)
+    return mux, bridge
 
 
 class GpxRecorder:

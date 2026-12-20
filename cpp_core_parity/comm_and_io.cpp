@@ -52,12 +52,19 @@ bool normalize_gps_sample(const GpsSample& sample, GpsSample& normalized) {
 }
 
 int clamp_zoom(int zoom) {
-    return std::max(11, std::min(16, zoom));
+    return std::max(kZoomMinLevel, std::min(kZoomMaxLevel, zoom));
+}
+
+bool zoom_level_from_test_index(int index, int& zoom) {
+    if (index < 0 || index > kZoomMaxLevel - kZoomMinLevel) return false;
+    zoom = kZoomMinLevel + index;
+    return true;
 }
 
 bool clamp_zoom(double zoom, int& normalized) {
     if (!std::isfinite(zoom)) return false;
-    zoom = std::max(11.0, std::min(16.0, zoom));
+    zoom = std::max(static_cast<double>(kZoomMinLevel),
+                    std::min(static_cast<double>(kZoomMaxLevel), zoom));
     const double lower = std::floor(zoom);
     const double fraction = zoom - lower;
     normalized = static_cast<int>(fraction > 0.5 ||

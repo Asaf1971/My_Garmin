@@ -13,6 +13,9 @@ enum class NavGpsStatus { GPS, IMU, NAV_FAIL };
 enum class MapOrientation { HEAD_UP, NORTH_UP };
 enum class OverlayType { NONE, BRIGHTNESS, ZOOM };
 enum class SettingKey { BRIGHTNESS, ZOOM, MAP_ORIENTATION };
+constexpr int kZoomMinLevel = 11;
+constexpr int kZoomMaxLevel = 16;
+constexpr int kZoomDefaultLevel = 14;
 using TileKey = std::tuple<int, int, int>;
 
 inline const char* gps_status_name(NavGpsStatus value) {
@@ -89,6 +92,7 @@ struct RenderSnapshot {
 bool validate_gps_sample(const GpsSample& sample);
 bool normalize_gps_sample(const GpsSample& sample, GpsSample& normalized);
 int clamp_zoom(int zoom);
+bool zoom_level_from_test_index(int index, int& zoom);
 // Finite fractional zooms round to nearest, ties to even, then clamp to 11..16.
 bool clamp_zoom(double zoom, int& normalized);
 int clamp_zoom(double zoom) = delete;

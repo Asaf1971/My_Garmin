@@ -1,7 +1,9 @@
 """Deterministic protocol tests for comm_and_io without UI or hardware dependencies."""
 
 import math
+import socket
 import sys
+import time
 import unittest
 from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
@@ -670,6 +672,17 @@ class GpsStreamingAndNavigationContractTests(unittest.TestCase):
         self.assertEqual(non_looping.poll_samples(0.5, sim_time_sec=1.1), [])
         self.assertFalse(non_looping.active)
 
+    def test_default_gpx_stream_is_two_hz_and_test_zoom_mapping_is_bounded(self):
+        bridge = comm.GpxStreamBridge([{"lat": 47.0, "lon": 8.0}])
+        self.assertEqual(bridge.tick_seconds, 0.5)
+        self.assertEqual(
+            [comm.zoom_level_from_test_index(index) for index in range(6)],
+            list(range(comm.ZOOM_MIN_LEVEL, comm.ZOOM_MAX_LEVEL + 1)),
+        )
+        for invalid in (-1, 6, True, 2.0):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                comm.zoom_level_from_test_index(invalid)
+
     def test_invalid_gpx_point_increments_its_rejection_counter(self):
         bridge = comm.GpxStreamBridge(
             [{"lat": math.nan, "lon": 8.0}],
@@ -722,6 +735,36 @@ class GpsStreamingAndNavigationContractTests(unittest.TestCase):
             [sample.timestamp_sec for sample in udp_samples],
             [2.0, 2.1],
         )
+
+    def test_live_udp_mux_receives_wifi_nmea_as_gps_sample(self):
+        from amoled_Pysim.track_gps_udp import format_rmc
+
+        mux, bridge = comm.create_live_gps_stream_mux("127.0.0.1", 0)
+        receiver = bridge.udp_receiver
+        try:
+            port = receiver._sock.getsockname()[1]
+            sample = comm.GpsSample(
+                source="GPX", seq=1, timestamp_sec=0.0,
+                lat=47.1234, lon=8.5678, speed_mps=1.5, bearing_deg=124.0,
+            )
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.sendto(format_rmc(sample), ("127.0.0.1", port))
+            tick = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and tick is None:
+                candidate = mux.build_tick_input(dt_sec=0.5, sim_time_sec=1.0)
+                if candidate.gps_samples:
+                    tick = candidate
+                else:
+                    time.sleep(0.01)
+            self.assertIsNotNone(tick)
+            received = tick.gps_samples[0]
+            self.assertIsInstance(received, comm.GpsSample)
+            self.assertEqual(received.source, "UDP")
+            self.assertAlmostEqual(received.lat, sample.lat, places=5)
+            self.assertAlmostEqual(received.lon, sample.lon, places=5)
+        finally:
+            bridge.stop()
 
     def test_nav_tick_validation_rejects_bad_time_and_nonfinite_fields(self):
         invalid_ticks = (

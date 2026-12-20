@@ -23,6 +23,8 @@ public:
     void update(double dt_sec);
     bool handle_event(const std::string& event_type, const std::vector<double>* payload = nullptr,
                       int point_idx = -1);
+    bool set_zoom_level(int zoom);
+    bool set_map_orientation(MapOrientation orientation);
 
     void toggle_record_or_pause(int point_idx = -1);
     void stop_recording();
@@ -36,6 +38,8 @@ public:
     NavSubState nav_substate = NavSubState::IDLE_NAV;
     bool pan_active = false;
     std::array<double, 2> pan_offset_px{{0.0, 0.0}};
+    int zoom_level = kZoomDefaultLevel;
+    MapOrientation map_orientation = MapOrientation::HEAD_UP;
     int brightness_pct = 100;
     int user_brightness_pct = 100;
     double boot_elapsed_sec = 0.0;

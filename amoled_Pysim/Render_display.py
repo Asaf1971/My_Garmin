@@ -418,9 +418,8 @@ class DisplayRenderer:
 
             if frame.show_rider:
                 cx, cy = (int(frame.rider_position[0]), int(frame.rider_position[1]))
-                pygame.draw.circle(surface, (12, 18, 24), (cx, cy), 10)
-                pygame.draw.circle(surface, self.rider_color, (cx, cy), 7)
-                pygame.draw.circle(surface, (255, 255, 255), (cx, cy), 2)
+                pygame.draw.circle(surface, (255, 255, 255), (cx, cy), 11)
+                pygame.draw.circle(surface, self.rider_color, (cx, cy), 8)
                 heading = (
                     0.0
                     if frame.snapshot.map_orientation == MapOrientation.HEAD_UP.value
