@@ -114,6 +114,7 @@ class DisplayFrame:
     active_tiles: tuple[tuple[int, int, int], ...]
     hud: HudLayout
     show_rider: bool = True
+    render_tiles: tuple[tuple[int, int, int], ...] | None = None
 
     @property
     def orientation_control(self) -> ControlBounds:
@@ -177,6 +178,7 @@ class DisplayRenderer:
         route_points: Iterable[dict] = (),
         active_tiles: Iterable[tuple[int, int, int]] = (),
         show_rider: bool = True,
+        render_tiles: Iterable[tuple[int, int, int]] | None = None,
     ) -> DisplayFrame:
         center = (self.width / 2.0, self.height / 2.0)
         zoom_idx = nav_core.zoom_level_to_idx(snapshot.zoom)
@@ -245,6 +247,7 @@ class DisplayRenderer:
             active_tiles=tuple(active_tiles),
             hud=_build_hud_layout(snapshot, self.width, self.height),
             show_rider=show_rider,
+            render_tiles=None if render_tiles is None else tuple(render_tiles),
         )
         self._last_frame = frame
         if self.mode == "hardware" and self.hardware_sink is not None:

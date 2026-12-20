@@ -1,0 +1,90 @@
+# Desktop communication parity
+
+From the repository root, with CMake, a C++17 compiler, `gpxpy` and `geopy`
+installed, run:
+
+```powershell
+.\.venv\Scripts\python.exe cpp_core_parity\verify_comm_and_io.py
+```
+
+`UdpIngress` adapts datagrams supplied by the caller; it does not open a
+socket or connect to firmware. `HYBRID_SNAPSHOT` accepts version 1
+`NAV_RENDER_SNAPSHOT` JSON and returns a snapshot and up to five tile keys.
+The keys' z component is the zoom index (`zoom - 11`), and the snapshot
+contains the pan offsets. The wire protocol rejects zooms outside 11-16;
+`NavTickInput` accepts finite fractional zooms, rounds to the nearest integer
+with ties to even (14.5 becomes 14; 15.5 becomes 16), then clamps to 11-16.
+The integer `clamp_zoom` overload clamps directly; the fractional overload
+returns false for non-finite inputs.
+
+Snapshot packets reject headings outside `[0, 360)`, while `NavSolution`
+validation normalizes finite headings modulo 360. The C++ solution validator
+also rejects duplicate tile keys and more than five keys; Python's current
+`validate_nav_solution` does not enforce those two restrictions.
+
+`RAW_GPS_FOR_CORE` accepts NMEA RMC/GGA sentences. The caller supplies the
+sequence number and timestamp; the adapter returns the last valid sentence in
+the datagram as a validated GPS sample. Fields absent from that sentence are
+zero, and fixes are not merged across sentences or datagrams. Invalid input
+returns an error and no result. The hybrid snapshot mode is used by the
+desktop UDP sender and the hybrid AMOLED firmware.
+
+## Hybrid render tiles and cache
+
+Hybrid snapshots may include `render_tiles`, a separate list of 1–16 unique
+absolute OSM `[zoom, x, y]` IDs. The existing `active_tiles` remain local
+navigation-grid keys; packets without `render_tiles` retain legacy rendering.
+The sender's viewport selector uses `DEFAULT_RENDER_CAP` in
+`amoled_Pysim/osm_render_tiles.py` (default 16). It raises an error rather
+than silently dropping required tiles. Its two-pixel safety margin selected up
+to nine tiles in the six full-track zoom-14 scenarios and up to eleven during
+free-play, so a cap of nine is insufficient for the latter.
+
+The hybrid firmware's `HYBRID_CACHE_CAP` defaults to 32 decoded RGB565 tiles;
+LRU eviction excludes every tile in the current render set.
+`HYBRID_DIRECTIONAL_PREFETCH` enables a movement-based prefetch when set to 1
+at build time; it defaults to 0. Cache counters include prefetch accesses.
+`pinned_eviction_attempts` counts violations caught by the final eviction
+guard, not pinned entries skipped while searching.
+
+32 decoded 256×256 RGB565 tiles require 4,194,304 bytes. The 368×448 RGB565
+framebuffer adds 329,728 bytes, totaling 4,524,032 bytes (about 4.314 MiB),
+before cache metadata, the PNG decoder, and other allocations. Actual free
+PSRAM and SD performance must be checked on the device.
+
+To run the full track and scripted zoom/pan/orientation stress test:
+
+```powershell
+.\.venv\Scripts\python.exe cpp_core_parity\track_tile_stress.py --output-dir C:\path\to\output
+```
+
+The output directory must already exist. Use `--points 300` for a shorter
+run. The runner writes a per-frame CSV, JSON summary and JSONL fault log,
+and returns a nonzero status for any gap, missing tile, selector error or
+desktop load exceeding 500 ms. It checks local PNG/BIN availability and uses
+the production C++ geometry and LRU metadata on the desktop, with prefetch
+disabled. Selection gaps are counted independently of missing-file pixels.
+This simulation does not establish physical display, SD, PSRAM, or deadline
+behavior on the ESP32.
+
+## Live hybrid tile diagnostic
+
+With the project's Python environment, CMake, and local `map_tiles` files,
+run the following with an existing writable output directory:
+
+```powershell
+.\.venv\Scripts\python.exe cpp_core_parity\hybrid_tile_diagnostic.py --output-dir C:\path\to\output
+```
+
+The window runs the first 300 track points for each of six NU/HU and pan
+scenarios at zoom 14. Magenta indicates an uncovered viewport pixel. The CSV
+and summary separate selection gaps from missing or invalid local tile files.
+The selector samples the viewport every eight pixels and picks the center and
+up to four additional OSM IDs; it does not prove that this is the optimal
+choice of five tiles. Use `--fps` to adjust replay speed, `--points` to change
+the number of track points, or `--tile-dir` to select a local tile root.
+
+The diagnostic passes shared OSM IDs to a desktop C++ geometry/key-resolution
+probe via a test-only adapter. It does not test the production UDP protocol,
+physical firmware, or files on an SD card. Production rendering defaults and
+the navigation contract are unchanged.

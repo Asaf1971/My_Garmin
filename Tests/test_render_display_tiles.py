@@ -352,6 +352,25 @@ class DisplayRendererTileTests(unittest.TestCase):
             pygame_module.transform.smoothscale.assert_called_once()
             pygame_module.transform.scale.assert_called_once()
 
+    def test_navigation_renderer_uses_only_supplied_render_tiles(self):
+        import pygame
+        from amoled_Pysim.Garmin_pydisp import NavigationDisplayRenderer
+
+        pygame.init()
+        try:
+            pygame.display.set_mode((1, 1))
+            renderer = NavigationDisplayRenderer()
+            snapshot = RenderSnapshot(lat=32.750578, lon=35.243729, zoom=14,
+                                      map_orientation="NORTH_UP")
+            wanted = ((14, 9795, 6612),)
+            frame = renderer.render(snapshot, render_tiles=wanted)
+            renderer._load_osm_tile = Mock(return_value=None)
+            renderer._draw_osm_map(pygame, pygame.Surface((368, 448)), frame)
+            self.assertEqual([call.args[1:] for call in renderer._load_osm_tile.call_args_list],
+                             list(wanted))
+        finally:
+            pygame.quit()
+
 
 if __name__ == "__main__":
     unittest.main()

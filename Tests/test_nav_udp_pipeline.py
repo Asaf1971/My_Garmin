@@ -1,14 +1,22 @@
 import json
 import os
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
+from datetime import datetime
 
 os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 from amoled_Pysim.nav_udp_protocol import SequenceGuard, parse_nav_datagram
 from amoled_Pysim.scenario_report import ScenarioReport
+from amoled_Pysim.compare_hybrid_logs import compare
+from amoled_Pysim.comm_and_io import UiEventType
+from amoled_Pysim.hybrid_udp import HybridSender, desktop_defaults
+from amoled_Pysim.step_schedular import StepScheduler
+from pathlib import Path
 
 
 def packet(**changes):
@@ -29,6 +37,107 @@ def packet(**changes):
 
 
 class NavUdpPipelineTests(unittest.TestCase):
+    def test_interactive_desktop_entry_sends_fixed_cadence(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(2)
+            path = Path(directory)
+            config = path / "config.h"
+            config.write_text('constexpr char kDesktopIp[] = "127.0.0.1";\n'
+                              'constexpr unsigned short kDesktopPort = 5005;\n')
+            tx = path / "tx.jsonl"
+            completed = subprocess.run(
+                [sys.executable, str(root / "amoled_Pysim" / "Garmin_pydisp.py"),
+                 "--board-ip", "127.0.0.1", "--board-port", str(receiver.getsockname()[1]),
+                 "--config", str(config), "--track", str(root / "data" / "track01.gpx"),
+                 "--tx-log", str(tx), "--steps", "4"],
+                cwd=root, env={**os.environ, "SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy"},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            first = parse_nav_datagram(receiver.recvfrom(8193)[0])
+            second = parse_nav_datagram(receiver.recvfrom(8193)[0])
+            self.assertEqual((first.seq, second.seq), (0, 1))
+            self.assertEqual((first.sim_time_sec, second.sim_time_sec), (0.5, 1.0))
+            records = [json.loads(line) for line in tx.read_text().splitlines()]
+            self.assertEqual(len(records), 2)
+            elapsed = (datetime.fromisoformat(records[1]["tx_time"]) -
+                       datetime.fromisoformat(records[0]["tx_time"])).total_seconds()
+            self.assertGreaterEqual(elapsed, 0.4)
+
+    def test_hybrid_sender_and_execution_log_comparison(self):
+        scheduler = StepScheduler(route_points=[
+            {"lat": 32.7, "lon": 35.2, "speed_mps": 1.0, "bearing_deg": 45},
+            {"lat": 32.7001, "lon": 35.2001, "speed_mps": 1.0, "bearing_deg": 90},
+        ])
+        with tempfile.TemporaryDirectory() as directory, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, \
+             socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as viewer:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(2)
+            viewer.bind(("127.0.0.1", 0))
+            viewer.settimeout(2)
+            tx = Path(directory) / "tx.jsonl"
+            rx = Path(directory) / "rx.jsonl"
+            sender = HybridSender(receiver.getsockname(), viewer.getsockname(), tx)
+            try:
+                for _ in range(4):
+                    result = scheduler.run_step(dt_sec=0.25)
+                    sender.send(result)
+                    self.assertEqual(receiver.recvfrom(8193)[0], viewer.recvfrom(8193)[0])
+                scheduler.ui_controls.open_zoom_overlay()
+                scheduler.ui_controls.step_zoom(1)
+                self.assertTrue(scheduler.handle_ui_event(
+                    UiEventType.SET_MAP_PAN, {"pan_active": True, "pan_offset_px": (20.0, -10.0)}))
+                result = scheduler.run_step(dt_sec=0.25, toggle_orientation=True)
+                sender.send(result)
+                packet_data, _ = receiver.recvfrom(8193)
+                message = parse_nav_datagram(packet_data)
+                self.assertEqual(viewer.recvfrom(8193)[0], packet_data)
+                self.assertEqual(message.snapshot.zoom, 15)
+                self.assertEqual(message.snapshot.map_orientation, "NORTH_UP")
+                self.assertTrue(message.snapshot.pan_active)
+                self.assertEqual(message.snapshot.pan_offset_px, (20.0, -10.0))
+                self.assertEqual(message.sim_time_sec, 1.25)
+                self.assertTrue(message.render_tiles)
+                self.assertTrue(all(tile[0] == 15 for tile in message.render_tiles))
+            finally:
+                sender.close()
+            sent = [json.loads(line) for line in tx.read_text().splitlines()]
+            self.assertEqual([entry["seq"] for entry in sent], list(range(5)))
+            self.assertEqual(sent[-1]["payload"], json.loads(packet_data))
+            execution = []
+            for entry in sent:
+                payload = entry["payload"]
+                execution.append({**{name: payload[name] for name in (
+                    "boot_id", "seq", "zoom", "heading_deg", "map_orientation",
+                    "pan_active", "pan_offset_px", "active_tiles")},
+                    "parse_ok": True, "applied": True})
+            rx.write_text("".join(json.dumps(entry) + "\n" for entry in execution))
+            self.assertEqual(compare(tx, rx)["missing"], [])
+            execution.pop(0)
+            execution[-1]["zoom"] = 11
+            execution[-1]["pan_offset_px"] = [999, 0]
+            execution[-1]["heading_deg"] = -1
+            execution.append({"parse_ok": False, "error": "invalid"})
+            rx.write_text("".join(json.dumps(entry) + "\n" for entry in execution))
+            summary = compare(tx, rx)
+            self.assertEqual(len(summary["missing"]), 1)
+            self.assertEqual(summary["mismatches"][0]["fields"],
+                             ["zoom", "heading_deg", "pan_offset_px"])
+            self.assertEqual(len(summary["invalid"]), 1)
+
+    def test_desktop_config_uses_explicit_constants(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.h"
+            config.write_text('constexpr char kDesktopIp[] = "127.0.0.1";\n'
+                              'constexpr unsigned short kDesktopPort = 5005;\n')
+            self.assertEqual(desktop_defaults(config), ("127.0.0.1", 5005))
+            config.write_text("constexpr int kDesktopPort = 0;\n")
+            with self.assertRaises(ValueError):
+                desktop_defaults(config)
+
     def test_packet_validation_rejects_malformed_and_out_of_range_fields(self):
         invalid = (
             b"{",
@@ -45,6 +154,11 @@ class NavUdpPipelineTests(unittest.TestCase):
             packet(active_tiles=[[3, True, 0]]),
             packet(active_tiles=[[2, 0, 0]]),
             packet(active_tiles=[[3, 0, 0], [3, 0, 0]]),
+            packet(render_tiles=[]),
+            packet(render_tiles=[[14, 1, 2], [14, 1, 2]]),
+            packet(render_tiles=[[13, 1, 2]]),
+            packet(render_tiles=[[14, -1, 2]]),
+            packet(render_tiles=[[14, i, 0] for i in range(17)]),
             packet(pan_offset_px=[0]),
             packet(batt_pct=101),
             packet(charger_connected=1),
@@ -55,6 +169,12 @@ class NavUdpPipelineTests(unittest.TestCase):
             with self.subTest(data=data[:120]):
                 with self.assertRaises(ValueError):
                     parse_nav_datagram(data)
+
+    def test_render_tiles_are_optional_and_absolute(self):
+        self.assertIsNone(parse_nav_datagram(packet()).render_tiles)
+        value = [[14, 9795, 6612], [14, 9796, 6612]]
+        self.assertEqual(parse_nav_datagram(packet(render_tiles=value)).render_tiles,
+                         tuple(map(tuple, value)))
 
     def test_sequence_guard_handles_reordering_and_boot_changes(self):
         guard = SequenceGuard()

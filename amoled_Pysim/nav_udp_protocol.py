@@ -14,6 +14,7 @@ from .comm_and_io import (
     build_render_snapshot,
 )
 from .state_machine import NavSubState, SystemState
+from .osm_render_tiles import MAX_RENDER_TILES
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class NavDatagram:
     power_simulated: bool
     track_status: str
     scenario: ScenarioInfo | None = None
+    render_tiles: tuple[tuple[int, int, int], ...] | None = None
 
 
 def _integer(value, name, minimum, maximum):
@@ -103,6 +105,22 @@ def parse_nav_datagram(data: bytes) -> NavDatagram:
         if tile[0] != zoom - 11 or tile in tiles:
             raise ValueError("tile zoom must match zoom and tiles must be unique")
         tiles.append(tile)
+    render_tiles = None
+    if "render_tiles" in message:
+        raw_render = message["render_tiles"]
+        if not isinstance(raw_render, list) or not 1 <= len(raw_render) <= MAX_RENDER_TILES:
+            raise ValueError("render_tiles must contain 1..16 OSM tiles")
+        render_tiles = []
+        for raw in raw_render:
+            if not isinstance(raw, list) or len(raw) != 3:
+                raise ValueError("each render tile must be a three-element array")
+            tile = (_integer(raw[0], "OSM zoom", zoom, zoom),
+                    _integer(raw[1], "OSM x", 0, (1 << zoom) - 1),
+                    _integer(raw[2], "OSM y", 0, (1 << zoom) - 1))
+            if tile in render_tiles:
+                raise ValueError("duplicate render tile")
+            render_tiles.append(tile)
+        render_tiles = tuple(render_tiles)
     pan = field("pan_offset_px")
     if not isinstance(pan, list) or len(pan) != 2:
         raise ValueError("pan_offset_px must be a two-element array")
@@ -168,7 +186,7 @@ def parse_nav_datagram(data: bytes) -> NavDatagram:
     )
     return NavDatagram(
         boot_id, seq, sim_time, snapshot, tuple(tiles), has_fix, power_simulated, track_status,
-        scenario,
+        scenario, render_tiles,
     )
 
 

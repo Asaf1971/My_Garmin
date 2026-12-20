@@ -396,20 +396,22 @@ def main() -> int:
                 orientation,
                 cycle,
             )
-            process.stdin.write(json.dumps({
+            request = {
                 "command": "step",
                 "dt_sec": 1.0,
                 "sim_time_sec": sim_time,
                 "zoom_level": 14,
                 "toggle_orientation": toggle,
                 "cycle_recording": cycle,
-                "map_orientation": orientation.value,
                 "lat": route[min(index, len(route) - 1)]["lat"],
                 "lon": route[min(index, len(route) - 1)]["lon"],
                 "ele": route[min(index, len(route) - 1)].get("ele", route[min(index, len(route) - 1)].get("alt_m", 0.0)),
                 "speed_mps": route[min(index, len(route) - 1)].get("speed_mps", 0.0),
                 "bearing_deg": route[min(index, len(route) - 1)].get("bearing_deg", 0.0),
-            }) + "\n")
+            }
+            if not toggle:
+                request["map_orientation"] = orientation.value
+            process.stdin.write(json.dumps(request) + "\n")
             process.stdin.flush()
             cpp = json.loads(process.stdout.readline())
             if cpp.get("type") == "error":

@@ -23,7 +23,7 @@ from display import IMOLED_disp
 
 
 class NavigationDisplayRenderer(DisplayRenderer):
-    """Render OSM tiles independently of the firmware's local-grid tile keys."""
+    """Render shared OSM tiles when supplied, preserving legacy rendering otherwise."""
 
     def render(
         self,
@@ -32,9 +32,11 @@ class NavigationDisplayRenderer(DisplayRenderer):
         route_points: Iterable[dict] = (),
         active_tiles: Iterable[tuple[int, int, int]] = (),
         show_rider: bool = True,
+        render_tiles: Iterable[tuple[int, int, int]] | None = None,
     ) -> DisplayFrame:
         frame = super().render(
-            snapshot, route_points=route_points, active_tiles=active_tiles, show_rider=show_rider
+            snapshot, route_points=route_points, active_tiles=active_tiles, show_rider=show_rider,
+            render_tiles=render_tiles,
         )
         viewport = self._viewport(frame)
         dx = viewport.centerx - frame.width / 2.0
@@ -73,10 +75,11 @@ class NavigationDisplayRenderer(DisplayRenderer):
 
         layer_size = math.ceil(math.hypot(viewport.width, viewport.height)) + 2
         layer = pygame_module.Surface((layer_size, layer_size))
-        layer.fill((19, 30, 43))
-        for coordinate in range(0, layer_size, 48):
-            pygame_module.draw.line(layer, (30, 47, 62), (coordinate, 0), (coordinate, layer_size))
-            pygame_module.draw.line(layer, (30, 47, 62), (0, coordinate), (layer_size, coordinate))
+        layer.fill((19, 30, 43) if frame.render_tiles is None else (0, 0, 0))
+        if frame.render_tiles is None:
+            for coordinate in range(0, layer_size, 48):
+                pygame_module.draw.line(layer, (30, 47, 62), (coordinate, 0), (coordinate, layer_size))
+                pygame_module.draw.line(layer, (30, 47, 62), (0, coordinate), (layer_size, coordinate))
         layer_center = layer_size / 2.0
         center_x, center_y, _, _ = nav_core.resolve_center_tile_and_anchor(
             look_lat, look_lon, osm_zoom
@@ -88,6 +91,8 @@ class NavigationDisplayRenderer(DisplayRenderer):
         tile_count = 2 ** osm_zoom
         for tile_x in range(center_x - radius, center_x + radius + 1):
             for tile_y in range(max(0, center_y - radius), min(tile_count, center_y + radius + 1)):
+                if frame.render_tiles is not None and (osm_zoom, tile_x, tile_y) not in frame.render_tiles:
+                    continue
                 lat_top, lon_left, lat_bottom, lon_right = nav_core.osm_tile_bounds_latlon(
                     tile_x, tile_y, osm_zoom
                 )
@@ -115,9 +120,13 @@ class NavigationDisplayRenderer(DisplayRenderer):
 
 
 def main():
+    if any(arg == "--board-ip" or arg.startswith("--board-ip=") for arg in sys.argv[1:]):
+        from amoled_Pysim.run_e2e_demo import main as interactive_main
+        interactive_main(sys.argv[1:])
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bind", default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=5005)
+    parser.add_argument("--port", "--listen-port", type=int, default=5005)
     parser.add_argument("--tile-dir", type=Path, default=PROJECT_ROOT / "map_tiles")
     args = parser.parse_args()
 
@@ -174,6 +183,7 @@ def main():
                             scenario_frame = renderer.render(
                                 message.snapshot, active_tiles=message.active_tiles,
                                 show_rider=message.has_fix,
+                                render_tiles=message.render_tiles,
                             )
                             renderer.draw(screen, scenario_frame)
                             pygame.display.flip()
@@ -190,6 +200,7 @@ def main():
                         frame = renderer.render(
                             message.snapshot, active_tiles=message.active_tiles,
                             show_rider=message.has_fix,
+                            render_tiles=message.render_tiles,
                         )
                     power = "simulated power" if message.power_simulated else "hardware power"
                     pygame.display.set_caption(

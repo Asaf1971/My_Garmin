@@ -1,0 +1,42 @@
+Shared OSM tile diagnostic
+Cases completed: 1800/1800
+Local tile root: C:\Users\yakty\OneDrive\garmin_amoled_project\map_tiles
+C++ is a desktop geometry/key-resolution probe; no physical SD or firmware was read.
+Coverage is measured in the desktop map viewport before rider/HUD overlays.
+Selection gaps exclude missing files; uncovered includes both causes.
+The selector samples at eight-pixel intervals and retains the center plus four tiles.
+Coverage gaps do not prove that every possible choice of five tiles would leave gaps.
+Exact parity verifies the test-only OSM-to-local-key adapter, not production UDP.
+
+NU all: 300 cases; center PASS 300; exact PASS 300; uncovered 40 cases, selection gaps 40, missing/invalid files 0; maximum 2.588% at point 300.
+  Uncovered point ranges: 261-300
+  Cases by viewport quadrant: {"bottom_left":39,"bottom_right":1}
+NU points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 0 cases, selection gaps 0, missing/invalid files 0; maximum 0.000% at point 1.
+HU all: 300 cases; center PASS 300; exact PASS 300; uncovered 118 cases, selection gaps 118, missing/invalid files 0; maximum 2.071% at point 275.
+  Uncovered point ranges: 113-117, 119-120, 161, 166, 170-171, 173-177, 182-184, 193-201, 203-204, 211-222, 225-300
+  Cases by viewport quadrant: {"top_right":96,"top_left":68,"bottom_left":12,"bottom_right":1}
+HU points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 0 cases, selection gaps 0, missing/invalid files 0; maximum 0.000% at point 1.
+NU_pan_a all: 300 cases; center PASS 300; exact PASS 300; uncovered 178 cases, selection gaps 178, missing/invalid files 0; maximum 4.370% at point 124.
+  Uncovered point ranges: 1-178
+  Cases by viewport quadrant: {"top_left":123,"top_right":55,"bottom_right":10}
+NU_pan_a points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 104 cases, selection gaps 104, missing/invalid files 0; maximum 1.711% at point 104.
+  Uncovered point ranges: 1-104
+  Cases by viewport quadrant: {"top_left":104}
+NU_pan_b all: 300 cases; center PASS 300; exact PASS 300; uncovered 200 cases, selection gaps 200, missing/invalid files 0; maximum 2.999% at point 162.
+  Uncovered point ranges: 101-300
+  Cases by viewport quadrant: {"top_left":61,"bottom_left":98,"bottom_right":50}
+NU_pan_b points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 4 cases, selection gaps 4, missing/invalid files 0; maximum 0.171% at point 104.
+  Uncovered point ranges: 101-104
+  Cases by viewport quadrant: {"top_left":4}
+HU_pan_a all: 300 cases; center PASS 300; exact PASS 300; uncovered 251 cases, selection gaps 251, missing/invalid files 0; maximum 2.906% at point 45.
+  Uncovered point ranges: 1-20, 22-46, 48-69, 71-149, 158-258, 267-270
+  Cases by viewport quadrant: {"top_left":77,"bottom_left":57,"bottom_right":155,"top_right":91}
+HU_pan_a points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 101 cases, selection gaps 101, missing/invalid files 0; maximum 2.906% at point 45.
+  Uncovered point ranges: 1-20, 22-46, 48-69, 71-104
+  Cases by viewport quadrant: {"top_left":41,"bottom_left":43,"bottom_right":59,"top_right":29}
+HU_pan_b all: 300 cases; center PASS 300; exact PASS 300; uncovered 139 cases, selection gaps 139, missing/invalid files 0; maximum 3.072% at point 96.
+  Uncovered point ranges: 10-45, 47-145, 165, 167-169
+  Cases by viewport quadrant: {"top_left":28,"top_right":39,"bottom_left":32,"bottom_right":105}
+HU_pan_b points 1-104: 104 cases; center PASS 104; exact PASS 104; uncovered 94 cases, selection gaps 94, missing/invalid files 0; maximum 3.072% at point 96.
+  Uncovered point ranges: 10-45, 47-104
+  Cases by viewport quadrant: {"top_left":26,"top_right":37,"bottom_left":30,"bottom_right":62}

@@ -1,0 +1,2 @@
+tick,elapsed_sim_s,state,sub_state,udp_poll_ms,nav_calc_ms,cache_update_ms,gpx_sync_ms,render_ms,measured_compute_ms,measured_io_ms,estimated_esp32_ms,budget_ms,slack_ms,over_budget,cache_len,max_cache_tiles,cache_hits,cache_misses,tiles_loaded,tiles_evicted,recorded_points_len,queue_len,warnings
+

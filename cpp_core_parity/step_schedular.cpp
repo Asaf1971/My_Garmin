@@ -10,7 +10,10 @@ StepScheduler::StepScheduler()
       state_machine(1.0) {}
 
 void StepScheduler::set_map_orientation(MapOrientation orientation) {
+    if (orientation != MapOrientation::HEAD_UP && orientation != MapOrientation::NORTH_UP)
+        throw std::invalid_argument("Invalid map orientation");
     map_orientation = orientation;
+    navigation_engine.map_orientation = orientation;
 }
 
 StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
@@ -23,9 +26,13 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
     }
     if (route_points.empty()) throw std::invalid_argument("route_points must not be empty");
 
-    sim_time_sec = sim_time_sec;
-    if (toggle_orientation)
-        map_orientation = navigation_engine.toggle_map_orientation();
+    this->sim_time_sec = sim_time_sec;
+    if (toggle_orientation) {
+        set_map_orientation(map_orientation == MapOrientation::HEAD_UP
+                            ? MapOrientation::NORTH_UP : MapOrientation::HEAD_UP);
+    } else {
+        set_map_orientation(map_orientation);
+    }
     if (state_machine.state == SystemState::POWER_ON) {
         state_machine.update(dt_sec);
         if (state_machine.state == SystemState::MAIN_MENU)
@@ -54,6 +61,8 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
     tick.gps_samples.push_back(sample);
     tick.map_orientation = map_orientation;
     tick.zoom_level = clamp_zoom(zoom_level);
+    tick.pan_active = state_machine.pan_active;
+    tick.pan_offset_px = state_machine.pan_offset_px;
 
     NavSolution solution = navigation_engine.step(tick);
     if (state_machine.nav_substate == NavSubState::RECORDING)
@@ -79,7 +88,11 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
         solution.speed_kmh,
         solution.elev_gain_m,
         state_machine.brightness_pct,
-        clamp_zoom(zoom_level)
+        clamp_zoom(zoom_level),
+        OverlayType::NONE,
+        state_machine.pan_active,
+        state_machine.pan_offset_px,
+        SettingKey::BRIGHTNESS
     };
     return result;
 }

@@ -1,0 +1,59 @@
+Render-set vs 64-entry cache study
+300 GPS points per scenario, zoom 14; desktop diagnostic viewport 368x371.
+5 baseline uses the earlier sampled center-plus-four selector.
+The 5 viewport, 9 viewport, and 16 viewport variants use the same
+viewport-intersecting tile IDs ranked by rasterized visible pixels.
+A cap is a maximum, not a requirement to fill the render set.
+Each scenario and cap starts a cold cache; hits/misses are per render-tile lookup.
+Prefetch disabled. Missing files are not inserted into the simulated cache.
+Files are local map_tiles; cache behavior and decoded PSRAM use are simulated.
+
+scenario cap selector failures max_uncovered_pct selection_gap_failures missing_file_failures points
+NU 5 baseline 40 2.588480 40 0 261-300
+NU 5 viewport 40 1.771065 40 0 261-300
+NU 9 viewport 0 0.000000 0 0 none
+NU 16 viewport 0 0.000000 0 0 none
+HU 5 baseline 118 2.071370 118 0 113-117, 119-120, 161, 166, 170-171, 173-177, 182-184, 193-201, 203-204, 211-222, 225-300
+HU 5 viewport 98 2.002520 98 0 119-120, 196-201, 203-204, 211-222, 225-300
+HU 9 viewport 0 0.000000 0 0 none
+HU 16 viewport 0 0.000000 0 0 none
+NU_pan_a 5 baseline 178 4.369800 178 0 1-178
+NU_pan_a 5 viewport 178 3.843900 178 0 1-178
+NU_pan_a 9 viewport 0 0.000000 0 0 none
+NU_pan_a 16 viewport 0 0.000000 0 0 none
+NU_pan_b 5 baseline 200 2.999385 200 0 101-300
+NU_pan_b 5 viewport 200 2.988398 200 0 101-300
+NU_pan_b 9 viewport 0 0.000000 0 0 none
+NU_pan_b 16 viewport 0 0.000000 0 0 none
+HU_pan_a 5 baseline 251 2.905631 251 0 1-20, 22-46, 48-69, 71-149, 158-258, 267-270
+HU_pan_a 5 viewport 251 2.629497 251 0 1-20, 22-46, 48-69, 71-149, 158-258, 267-270
+HU_pan_a 9 viewport 0 0.000000 0 0 none
+HU_pan_a 16 viewport 0 0.000000 0 0 none
+HU_pan_b 5 baseline 139 3.071897 139 0 10-45, 47-145, 165, 167-169
+HU_pan_b 5 viewport 134 2.943719 134 0 10-20, 22-45, 47-145
+HU_pan_b 9 viewport 0 0.000000 0 0 none
+HU_pan_b 16 viewport 0 0.000000 0 0 none
+
+Cache totals across six independently cold-started scenarios:
+cap=5 selector=baseline LRU: hits=8950 misses=50 evictions=0 pinned_evictions=0 max_resident=11
+cap=5 selector=baseline FIFO: hits=8950 misses=50 evictions=0 pinned_evictions=0 max_resident=11
+cap=5 selector=viewport LRU: hits=8206 misses=43 evictions=0 pinned_evictions=0 max_resident=9
+cap=5 selector=viewport FIFO: hits=8206 misses=43 evictions=0 pinned_evictions=0 max_resident=9
+cap=9 selector=viewport LRU: hits=9368 misses=47 evictions=0 pinned_evictions=0 max_resident=11
+cap=9 selector=viewport FIFO: hits=9368 misses=47 evictions=0 pinned_evictions=0 max_resident=11
+cap=16 selector=viewport LRU: hits=9368 misses=47 evictions=0 pinned_evictions=0 max_resident=11
+cap=16 selector=viewport FIFO: hits=9368 misses=47 evictions=0 pinned_evictions=0 max_resident=11
+cap=9 actual render-set size distribution: {4: 751, 5: 127, 6: 679, 7: 242, 8: 1}
+cap=16 actual render-set size distribution: {4: 751, 5: 127, 6: 679, 7: 242, 8: 1}
+
+Cache synthetic stress: PASS: LRU/FIFO eviction order, pinned-victim skip, and over-capacity rejection
+All zoom-14 local tile files: count=696, mean=15413.49 bytes, max=42880 bytes, min=103 bytes.
+Unique local files used by this study: count=14, mean=21316.93 bytes, max=29223 bytes.
+64 x zoom-14 mean compressed-file size = 986463 bytes; 64 x max = 2744320 bytes.
+Current firmware decodes every 256x256 tile to RGB565: 131072 bytes/tile;
+64 tiles = 8388608 bytes (8 MiB), plus framebuffer 329728 bytes;
+together = 8718336 bytes (8.3145 MiB), before metadata, decoder, and other allocations.
+Physical PSRAM capacity/free heap and actual hardware loading were not measured.
+
+Frame report: C:\Users\yakty\.copilot\session-state\925118a6-cb35-425c-9276-f1f6197bd1b0\files\render_cache_frames.csv
+Cache report: C:\Users\yakty\.copilot\session-state\925118a6-cb35-425c-9276-f1f6197bd1b0\files\render_cache_metrics.csv

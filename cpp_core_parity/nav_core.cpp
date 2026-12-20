@@ -143,19 +143,14 @@ MapOrientation NavigationEngine::toggle_map_orientation() {
 }
 
 NavSolution NavigationEngine::step(const NavTickInput& tick) {
-    if (!(tick.dt_sec > 0.0) || !std::isfinite(tick.dt_sec) ||
-        !std::isfinite(tick.sim_time_sec) || tick.sim_time_sec < 0.0 ||
-        !std::isfinite(tick.pan_offset_px[0]) || !std::isfinite(tick.pan_offset_px[1]) ||
-        tick.viewport_width <= 0) {
-        last_error = "Invalid tick";
+    NavTickInput valid_tick;
+    std::size_t rejected = 0;
+    if (!validate_nav_tick_input(tick, valid_tick, rejected, last_error)) {
         return last_solution;
     }
-    map_orientation = tick.map_orientation;
-    std::vector<GpsSample> accepted;
-    for (const GpsSample& sample : tick.gps_samples) {
-        if (validate_gps_sample(sample)) accepted.push_back(sample);
-        else ++rejected_samples_total;
-    }
+    rejected_samples_total += rejected;
+    map_orientation = valid_tick.map_orientation;
+    const std::vector<GpsSample>& accepted = valid_tick.gps_samples;
 
     if (!accepted.empty()) {
         for (const GpsSample& sample : accepted) {
@@ -186,11 +181,11 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
         pos_uncertainty_m_ = 2.0;
         gps_status = NavGpsStatus::GPS;
     } else {
-        gps_lost_sec += tick.dt_sec;
+        gps_lost_sec += valid_tick.dt_sec;
         gps_status = gps_lost_sec <= 300.0 ? NavGpsStatus::IMU : NavGpsStatus::NAV_FAIL;
         double speed_mps = std::max(0.0, speed_kmh_ / 3.6);
         if (speed_mps > 0.0 && has_fix_ever_) {
-            double step_dist = speed_mps * tick.dt_sec;
+            double step_dist = speed_mps * valid_tick.dt_sec;
             double rad = heading_deg_ * kPi / 180.0;
             double east = std::sin(rad) * step_dist;
             double north = std::cos(rad) * step_dist;
@@ -201,14 +196,16 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
             speed_kmh_ = 0.0;
         }
         double drift = gps_status == NavGpsStatus::IMU ? 0.35 : 1.2;
-        pos_uncertainty_m_ = std::min(5000.0, pos_uncertainty_m_ + drift * tick.dt_sec);
+        pos_uncertainty_m_ = std::min(5000.0, pos_uncertainty_m_ + drift * valid_tick.dt_sec);
     }
 
-    int zoom = has_fix_ever_ ? clamp_zoom(tick.zoom_level) : 11;
-    auto selected = update_tiles(zoom, tick.pan_offset_px, tick.pan_active, tick.viewport_width);
-    last_solution = {lat_, lon_, speed_kmh_, heading_deg_, distance_km_,
-                     elev_gain_m_, gps_status, gps_lost_sec,
-                     pos_uncertainty_m_, selected};
+    int zoom = has_fix_ever_ ? static_cast<int>(valid_tick.zoom_level) : 11;
+    auto selected = update_tiles(zoom, valid_tick.pan_offset_px, valid_tick.pan_active, valid_tick.viewport_width);
+    NavSolution candidate{lat_, lon_, speed_kmh_, heading_deg_, distance_km_,
+                          elev_gain_m_, gps_status, gps_lost_sec,
+                          pos_uncertainty_m_, selected};
+    NavSolution clean;
+    if (validate_nav_solution(candidate, clean, last_error)) last_solution = clean;
     return last_solution;
 }
 

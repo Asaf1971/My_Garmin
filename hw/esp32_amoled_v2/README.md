@@ -15,7 +15,130 @@ Waveshare's Arduino examples specify at least 3.0.6. This skeleton does not
 include those examples or their V2 drivers. Choose and validate a compatible
 toolchain and V2-specific drivers before implementing peripherals.
 
+## Five-tile PSRAM motion test
+
+The separate `osm_five_tile_test` environment is hardware-unverified and does
+not change the default firmware. It preloads a fixed cross of five 256x256 OSM
+tiles at zoom 15 into PSRAM, plus a 368x448 RGB565 framebuffer (985,088 bytes
+total, excluding decoder and other allocations). It uses the existing 1-bit
+SD_MMC pins and CO5300/GFX setup. The map is head-up, with pixels enlarged 2x
+using nearest-neighbor sampling. Heading increases smoothly from 0 to 375
+degrees across the planned legs, crossing 360 degrees to exercise wrap-around.
+The fixed cross has no diagonal tiles or dynamic recentering, so rotation can
+expose uncovered pixels; these are displayed in black, not treated as errors.
+This is a fixed test cross, not a general-purpose scrolling or eviction cache.
+
+Copy five tiles to the SD card, for example:
+
+```text
+/map_tiles/15/19569/13219.png  center
+/map_tiles/15/19569/13218.png  top
+/map_tiles/15/19569/13220.png  bottom
+/map_tiles/15/19570/13219.png  right
+/map_tiles/15/19568/13219.png  left
+```
+
+The equivalent `/tiles/15/x/y` paths are also searched. Each tile must be a
+256x256 PNG or a 131,072-byte, row-major, little-endian RGB565 `.bin`. PNG is
+preferred over BIN within each root; `/map_tiles` is searched first. The
+full-screen raw format accepted by the single-tile test is not a map tile and
+is not accepted here. Change `kCenterX` and `kCenterY` in
+`src/Tests/osm_five_tile_test.cpp` and rebuild to use another interior tile and
+its four neighbors. Missing, invalid, or unreadable tiles stop the test rather
+than displaying a partial map.
+
+Build without uploading:
+
+```powershell
+$Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
+& $Pio run -d hw\esp32_amoled_v2 -e osm_five_tile_test -j 1
+```
+
+After following the backup and recovery precautions below and deliberately
+uploading the test firmware, monitor USB serial at 115200 baud. It starts at
+the center and runs once: up 30 s, down 60 s, back 30 s, right 30 s, left
+60 s, and back 30 s. Offsets and targets are **display pixels**, so 512 pixels
+equal one OSM tile; positive Y is south. `LEG_START`, `PROGRESS` (about once a
+second), `LEG_END`, and `COMPLETE` report elapsed times, offsets, heading,
+normalized heading, and the active tile mask. Each `FRAME` reports uncovered
+pixels and synchronous flush time. Each `DISPLAY` leg summary reports total and
+maximum uncovered pixels, frames with gaps, and average and maximum flush time.
+`CACHE` lists all allocated tiles, and `ACTIVE` lists the tiles intersecting the
+current viewport. PNG `decode_wall_us` includes SD reads;
+`sd_read_seek_us` measures callback reads and seeks and is not additional time.
+The raw timing includes open and read. Slow flushes or serial logging may
+increase actual leg durations; the time-based positions skip frames rather
+than slowing the planned motion. Reset the board to repeat.
+
 ## Navigation playback and desktop display
+
+### Hybrid desktop-to-AMOLED test
+
+The `hybrid_amoled` target is hardware-unverified. It includes `comm_and_io`,
+but not `nav_core`; Python runs the core at 0.25-second GPX steps and sends
+one snapshot every two steps (0.5 seconds). The board listens on `kDesktopPort` from the private
+`src/navigation/imoled_config.h` and prints its assigned IP on USB serial.
+`kDesktopIp` remains the desktop address; use `--board-ip` for the board.
+Keep the configured header and firmware binary private.
+
+Copy OSM 256x256 PNG or little-endian RGB565 BIN tiles to the SD card under
+`/map_tiles/z/x/y.png` (or `.bin`; `/tiles` is also supported). The board
+resolves an OSM center from the snapshot's panned position and zoom. It maps
+each `active_tiles` local-grid offset relative to the first key onto the OSM
+center without reversing either axis. Positive local y therefore selects the
+next higher OSM y (south on an OSM map).
+The selected tiles, including diagonals, are loaded into PSRAM and reused when
+possible. The local and OSM grids have different sizes and boundaries, so this
+relative mapping is approximate and uncovered areas may still be black. Both
+sets of keys are logged separately. A green circle marks the snapshot's
+latitude/longitude; it moves with the map when panning.
+
+From the repository root, after following the backup precautions and choosing
+to upload:
+
+```powershell
+$Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
+& $Pio run -d hw\esp32_amoled_v2 -e hybrid_amoled -t upload
+& $Pio device monitor -d hw\esp32_amoled_v2 -b 115200
+```
+
+In another terminal, replace the example address with the board IP printed by
+the monitor:
+
+```powershell
+.\.venv\Scripts\python.exe amoled_Pysim\Garmin_pydisp.py --board-ip 192.0.2.1
+```
+
+This opens the interactive scheduler window: drag to pan, use the on-screen
+zoom control, `M` for orientation, and `S` or the gear for settings. It reads
+`data/track01.gpx` and stops at the last point; `--track` selects another GPX
+and `--steps` limits a run. It fails clearly if the track or private config is
+missing. `--board-port` (alias `--tx-port`) must match the board's configured
+`kDesktopPort`. For a separate, passive desktop viewer, start it first with
+`Garmin_pydisp.py --listen-port 5006`, then add `--listen-port 5006` to the
+sender command; the viewer receives a copy at `kDesktopIp:5006`.
+
+The sender appends full payloads to `logs/hybrid_tx.jsonl`; override with
+`--tx-log` to isolate a run. The board appends raw received payloads, validation
+status, applied values, OSM tile load status, uncovered pixels, render and flush times
+to `/hybrid_rx.jsonl` on the SD card, flushing each record. It stops accepting
+packets on a log write/sync failure. Serial `[RX]` lines also show `sync_us`,
+`total_us`, and `over_budget=1` when processing reaches 500 ms. These timings
+must be checked on the actual board, especially when tiles are loaded.
+Power down safely, copy the SD log to the
+desktop, then compare:
+
+```powershell
+.\.venv\Scripts\python.exe amoled_Pysim\compare_hybrid_logs.py logs\hybrid_tx.jsonl C:\path\to\hybrid_rx.jsonl
+```
+
+The comparison reports missing, duplicate, invalid, unapplied and mismatched
+packets. UDP delivery is not guaranteed; slow SD loads or display flushes may
+drop packets before the application receives them. A matching log confirms
+recorded execution parameters, not pixel correctness or physical display
+operation. The unauthenticated UDP test should run only on a trusted network.
+Logs contain location data; keep them private. Use fresh log paths or matching
+log sets for each run.
 
 The `imoled_navigation` environment is a **hardware-unverified integration**.
 It brings up the existing CO5300 display and SD pins, then runs

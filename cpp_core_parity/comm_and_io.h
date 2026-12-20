@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -10,6 +11,9 @@ namespace core {
 
 enum class NavGpsStatus { GPS, IMU, NAV_FAIL };
 enum class MapOrientation { HEAD_UP, NORTH_UP };
+enum class OverlayType { NONE, BRIGHTNESS, ZOOM };
+enum class SettingKey { BRIGHTNESS, ZOOM, MAP_ORIENTATION };
+using TileKey = std::tuple<int, int, int>;
 
 inline const char* gps_status_name(NavGpsStatus value) {
     switch (value) {
@@ -40,7 +44,7 @@ struct NavTickInput {
     double sim_time_sec = 0.0;
     std::vector<GpsSample> gps_samples;
     MapOrientation map_orientation = MapOrientation::HEAD_UP;
-    int zoom_level = 14;
+    double zoom_level = 14;
     std::array<double, 2> pan_offset_px{{0.0, 0.0}};
     bool pan_active = false;
     int viewport_width = 368;
@@ -56,29 +60,78 @@ struct NavSolution {
     NavGpsStatus gps_status = NavGpsStatus::NAV_FAIL;
     double gps_lost_sec = 0.0;
     double pos_uncertainty_m = 25.0;
-    std::vector<std::tuple<int, int, int>> active_tiles;
+    std::vector<TileKey> active_tiles;
 };
 
 struct RenderSnapshot {
-    std::string state = "POWER_ON";
+    std::string state = "IDLE_NAV";
     int batt_pct = 100;
     bool charger_connected = false;
-    NavGpsStatus gps_status = NavGpsStatus::NAV_FAIL;
+    NavGpsStatus gps_status = NavGpsStatus::GPS;
     double gps_lost_sec = 0.0;
-    double pos_uncertainty_m = 25.0;
-    double lat = 32.7940;
-    double lon = 34.9896;
+    double pos_uncertainty_m = 0.0;
+    double lat = 0.0;
+    double lon = 0.0;
     double heading_deg = 0.0;
     std::string map_orientation = "HEAD_UP";
-    std::string rec_state = "IDLE_NAV";
+    std::string rec_state = "IDLE";
     double distance_km = 0.0;
     double speed_kmh = 0.0;
     double elev_gain_m = 0.0;
-    int brightness_pct = 100;
+    int brightness_pct = 80;
     int zoom = 14;
+    OverlayType active_overlay = OverlayType::NONE;
+    bool pan_active = false;
+    std::array<double, 2> pan_offset_px{{0.0, 0.0}};
+    SettingKey settings_selection = SettingKey::BRIGHTNESS;
 };
 
 bool validate_gps_sample(const GpsSample& sample);
+bool normalize_gps_sample(const GpsSample& sample, GpsSample& normalized);
 int clamp_zoom(int zoom);
+// Finite fractional zooms round to nearest, ties to even, then clamp to 11..16.
+bool clamp_zoom(double zoom, int& normalized);
+int clamp_zoom(double zoom) = delete;
+bool validate_nav_tick_input(const NavTickInput& input, NavTickInput& normalized,
+                             std::size_t& rejected_samples, std::string& error);
+bool validate_nav_solution(const NavSolution& solution, NavSolution& normalized,
+                           std::string& error);
+
+class NavSolutionGuard {
+public:
+    NavSolutionGuard() = default;
+    explicit NavSolutionGuard(const NavSolution& initial);
+    std::optional<NavSolution> accept_or_fallback(const NavSolution& candidate);
+    const std::optional<NavSolution>& last_valid() const { return last_valid_; }
+    std::size_t fault_count = 0;
+    std::string last_error;
+private:
+    std::optional<NavSolution> last_valid_;
+};
+
+enum class UdpIngressMode { HYBRID_SNAPSHOT, RAW_GPS_FOR_CORE };
+
+struct UdpIngressResult {
+    std::optional<RenderSnapshot> snapshot;
+    std::vector<TileKey> active_tiles;
+    std::optional<std::vector<TileKey>> render_tiles;
+    std::optional<GpsSample> gps_sample;
+    uint32_t boot_id = 0;
+    uint64_t seq = 0;
+    bool has_fix = false;
+};
+
+// The caller owns the socket and supplies sequence/time for NMEA. The last valid
+// RMC/GGA sentence is returned; absent sentence fields default to zero.
+// Snapshot tile zoom values are indices (zoom - 11), matching nav_udp_protocol.
+class UdpIngress {
+public:
+    explicit UdpIngress(UdpIngressMode mode) : mode_(mode) {}
+    void set_mode(UdpIngressMode mode) { mode_ = mode; }
+    bool parse(const std::string& datagram, int seq, double timestamp_sec,
+               UdpIngressResult& result, std::string& error) const;
+private:
+    UdpIngressMode mode_;
+};
 
 } // namespace core
