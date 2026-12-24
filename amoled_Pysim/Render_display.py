@@ -10,22 +10,13 @@ try:
     from .comm_and_io import (
         MapOrientation,
         RenderSnapshot,
-        ZOOM_MAX_LEVEL,
-        ZOOM_MIN_LEVEL,
-    )
-    from .ui_controls import (
-        brightness_pct_to_slider_y,
-        zoom_level_to_slider_y,
     )
 except ImportError:
     import nav_core
     from comm_and_io import (
         MapOrientation,
         RenderSnapshot,
-        ZOOM_MAX_LEVEL,
-        ZOOM_MIN_LEVEL,
     )
-    from ui_controls import brightness_pct_to_slider_y, zoom_level_to_slider_y
 
 from display import IMOLED_disp
 
@@ -252,8 +243,7 @@ class DisplayRenderer:
             if self._last_frame is not None
             else _build_hud_layout(RenderSnapshot(), self.width, self.height)
         )
-        if layout.settings_control.contains(position) and self.on_settings_toggle is not None:
-            self.on_settings_toggle()
+        if layout.settings_control.contains(position):
             return True
         control = layout.orientation_control
         if not control.contains(position) or self.on_orientation_toggle is None:
@@ -447,19 +437,12 @@ class DisplayRenderer:
             charging=snapshot.charger_connected,
             map_orientation=snapshot.map_orientation,
             rec_state=snapshot.rec_state,
+            recording_elapsed_sec=snapshot.recording_elapsed_sec,
+            clock_hhmm=snapshot.clock_hhmm,
+            power_level=snapshot.power_level,
+            main_menu_selection=getattr(snapshot.main_menu_selection, "value", snapshot.main_menu_selection),
             brightness_pct=snapshot.brightness_pct,
-            brightness_slider_y=brightness_pct_to_slider_y(
-                snapshot.brightness_pct
-            ),
             zoom_level=snapshot.zoom,
-            active_overlay=getattr(
-                snapshot.active_overlay,
-                "value",
-                snapshot.active_overlay,
-            ),
-            zoom_slider_y=zoom_level_to_slider_y(snapshot.zoom),
-            zoom_min_level=ZOOM_MIN_LEVEL,
-            zoom_max_level=ZOOM_MAX_LEVEL,
             state=snapshot.state,
             settings_selection=getattr(
                 snapshot.settings_selection,
@@ -469,6 +452,10 @@ class DisplayRenderer:
             distance_km=snapshot.distance_km,
             speed_kmh=snapshot.speed_kmh,
             elev_gain_m=int(round(snapshot.elev_gain_m)),
+            elevation_m=snapshot.elevation_m,
+            page=snapshot.page,
+            boot_progress=snapshot.boot_progress,
+            pan_active=snapshot.pan_active,
         )
         brightness = max(0, min(100, snapshot.brightness_pct))
         if brightness < 100:

@@ -1,3 +1,4 @@
+import argparse
 from pathlib import Path
 import sys
 
@@ -6,12 +7,13 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from amoled_Pysim.Render_display import DisplayRenderer
+from amoled_Pysim.Garmin_pydisp import NavigationDisplayRenderer
 from amoled_Pysim.comm_and_io import SettingKey, UiEventType
+from amoled_Pysim.hybrid_udp import HybridSender, desktop_defaults
 from amoled_Pysim.step_schedular import StepScheduler
 from amoled_Pysim.state_machine import SystemState
 from amoled_Pysim.ui_controls import UiControlAction
 
-TOTAL_STEPS = 5000
 TARGET_FPS = 30
 CONTROLLER_WINDOW_SIZE = (320, 160)
 
@@ -51,35 +53,67 @@ def _draw_power_off_controller(pygame_module, screen) -> None:
     )
 
 
-def main() -> None:
+def main(argv=None) -> None:
+    parser = argparse.ArgumentParser(description="Interactive Python navigation and hybrid UDP sender")
+    parser.add_argument("--board-ip", required=True, help="ESP32 receiver address")
+    parser.add_argument("--board-port", "--tx-port", type=int, help="ESP32 UDP port (default: kDesktopPort)")
+    parser.add_argument("--listen-port", type=int, help="Also send to Garmin_pydisp at this desktop port")
+    parser.add_argument("--config", type=Path, default=PROJECT_ROOT / "hw" / "esp32_amoled_v2" /
+                        "src" / "navigation" / "imoled_config.h")
+    parser.add_argument("--track", type=Path, default=PROJECT_ROOT / "data" / "track01.gpx")
+    parser.add_argument("--tx-log", type=Path, default=PROJECT_ROOT / "logs" / "hybrid_tx.jsonl")
+    parser.add_argument("--steps", type=int, help="Stop after this many GPX steps")
+    parser.add_argument("--auto-navigate", action="store_true",
+                        help="Automatically activate Navigation after boot (unattended replay)")
+    args = parser.parse_args(argv)
+    if not args.track.is_file():
+        parser.error(f"track not found: {args.track}; specify --track")
+    if args.steps is not None and args.steps < 1:
+        parser.error("--steps must be positive")
+    try:
+        desktop_ip, default_port = desktop_defaults(args.config)
+        board_port = args.board_port if args.board_port is not None else default_port
+        if not 1 <= board_port <= 65535 or (args.listen_port is not None and
+                                             not 1 <= args.listen_port <= 65535):
+            parser.error("UDP ports must be in 1..65535")
+        viewer = (desktop_ip, args.listen_port) if args.listen_port else None
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     import pygame
 
-    base_dir = Path(__file__).resolve().parent.parent
-    gpx_path = base_dir / "data" / "Track02.GPX"
-
-    renderer = DisplayRenderer(mode="pygame")
+    renderer = NavigationDisplayRenderer(mode="pygame")
     scheduler = StepScheduler(
-        route_path=gpx_path if gpx_path.exists() else None,
+        route_path=args.track,
         renderer=renderer,
         boot_duration_sec=1.0,
         zoom_level=14,
     )
+    try:
+        sender = HybridSender((args.board_ip, board_port), viewer, args.tx_log)
+    except OSError as exc:
+        parser.error(str(exc))
+    total_steps = min(args.steps, len(scheduler.route_points)) if args.steps else len(scheduler.route_points)
     pygame.init()
     screen = pygame.display.set_mode((renderer.width, renderer.height))
     pygame.display.set_caption(
         "E2E StepScheduler + Render_display "
-        "(M: map, R: record, S/gear: settings, C: recenter, "
-        "top-left: brightness, top-right: zoom, "
+        "(M: map, R: record, S: settings, C: recenter, "
         "hold Up/Down: top/bottom buttons)"
     )
     clock = pygame.time.Clock()
 
     step_num = 0
+    tick_num = 0
+    auto_navigated = False
     running = True
     controller_window = False
+    pending_toggle = False
+    pending_record = False
+    accumulated = 0.0
+    frame = None
 
     try:
-        while running and step_num < TOTAL_STEPS:
+        while running and step_num < total_steps:
             dt_sec = clock.tick(TARGET_FPS) / 1000.0
             if dt_sec <= 0.0:
                 dt_sec = 1.0 / TARGET_FPS
@@ -149,9 +183,12 @@ def main() -> None:
 
             if not running:
                 break
+            pending_toggle ^= manual_toggle
+            pending_record |= cycle_recording
 
             pressed_keys = pygame.key.get_pressed()
             held_timestamp_ms = pygame.time.get_ticks()
+            scheduler.update_record_control(held_timestamp_ms)
             scheduler.update_button_state(
                 "TOP",
                 bool(pressed_keys[pygame.K_UP]),
@@ -175,7 +212,7 @@ def main() -> None:
             if controller_window:
                 _draw_power_off_controller(pygame, screen)
                 pygame.display.set_caption(
-                    f"POWER_OFF | Step {step_num}/{TOTAL_STEPS} | "
+                    f"POWER_OFF | Step {step_num}/{total_steps} | "
                     f"idx={scheduler.route_index} | {scheduler.map_orientation.value} | "
                     f"REC={scheduler.state_machine.nav_substate.value} | "
                     "Hold Down >=4000ms to wake | Esc: close demo"
@@ -183,36 +220,47 @@ def main() -> None:
                 pygame.display.flip()
                 continue
 
-            step_num += 1
+            accumulated += dt_sec
+            if accumulated < 0.25:
+                if frame is not None:
+                    renderer.draw(screen, frame)
+                    pygame.display.flip()
+                continue
+            accumulated -= 0.25
+            previous_route_index = scheduler.route_index
             result = scheduler.run_step(
-                dt_sec=dt_sec,
-                toggle_orientation=manual_toggle,
-                cycle_recording=cycle_recording,
+                dt_sec=0.25,
+                toggle_orientation=pending_toggle,
+                cycle_recording=pending_record,
             )
-            renderer.draw(screen, result.frame)
+            pending_toggle = pending_record = False
+            if scheduler.route_index != previous_route_index:
+                step_num += 1
+            tick_num += 1
+            if args.auto_navigate and not auto_navigated and result.system_state == SystemState.MAIN_MENU:
+                auto_navigated = scheduler.handle_button_press("TOP", 100)
+            if tick_num % 2 == 0:
+                sender.send(result)
+            frame = result.frame
+            renderer.draw(screen, frame)
 
             ori = getattr(
                 result.snapshot.map_orientation,
                 "value",
                 result.snapshot.map_orientation,
             )
-            overlay = getattr(
-                result.snapshot.active_overlay,
-                "value",
-                result.snapshot.active_overlay,
-            )
             pygame.display.set_caption(
-                f"Step {step_num}/{TOTAL_STEPS} | state={result.system_state.value} | "
+                f"Step {step_num}/{total_steps} | state={result.system_state.value} | "
                 f"idx={result.route_index} | "
                 f"{ori} | BRT={result.snapshot.brightness_pct}% | "
-                f"Z={result.snapshot.zoom} | UI={overlay} | "
+                f"Z={result.snapshot.zoom} | "
                 f"REC={result.snapshot.rec_state} | M=map R=record "
                 f"| setting={result.snapshot.settings_selection.value} "
-                "| S/gear=settings C=recenter, top-left=brightness, "
-                "top-right=zoom, hold UP/DOWN=buttons"
+                "| S=settings C=recenter, hold UP/DOWN=buttons"
             )
             pygame.display.flip()
     finally:
+        sender.close()
         pygame.quit()
 
 

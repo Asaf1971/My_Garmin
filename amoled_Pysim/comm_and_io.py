@@ -34,6 +34,13 @@ class SettingKey(str, Enum):
     MAP_ORIENTATION = "MAP_ORIENTATION"
 
 
+class MainMenuCard(str, Enum):
+    NAVIGATION = "NAVIGATION"
+    BATTERY = "BATTERY"
+    BRIGHTNESS = "BRIGHTNESS"
+    SETTINGS = "SETTINGS"
+
+
 class UiEventType(str, Enum):
     BTN_TOP_SHORT = "BTN_TOP_SHORT"                     # MSG-IN-01
     BTN_TOP_LONG = "BTN_TOP_LONG"                       # MSG-IN-02
@@ -53,6 +60,9 @@ class UiEventType(str, Enum):
     SELECT_SETTING = "SELECT_SETTING"                   # MSG-IN-16
     ADJUST_SETTING = "ADJUST_SETTING"                   # MSG-IN-17
     SET_MAP_PAN = "SET_MAP_PAN"                         # MSG-IN-18
+    SELECT_MAIN_MENU_CARD = "SELECT_MAIN_MENU_CARD"
+    ACTIVATE_MAIN_MENU_CARD = "ACTIVATE_MAIN_MENU_CARD"
+    ADJUST_MAIN_MENU_BRIGHTNESS = "ADJUST_MAIN_MENU_BRIGHTNESS"
 
 
 @dataclass
@@ -127,6 +137,9 @@ UI_EVENT_PAYLOAD_SCHEMAS: dict[UiEventType, dict[str, type]] = {
     UiEventType.TOGGLE_MAP_ORIENTATION: {
         "timestamp_ms": int,
     },
+    UiEventType.SELECT_MAIN_MENU_CARD: {"card": MainMenuCard},
+    UiEventType.ACTIVATE_MAIN_MENU_CARD: {"card": MainMenuCard},
+    UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS: {"delta": int},
 }
 
 # --- Input Guard, Routing & I/O Boundary (BL-08) ---
@@ -254,7 +267,7 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
         payload["timeout_ms"] = DEFAULT_OVERLAY_TIMEOUT_MS
     if event.event_type in (UiEventType.OVERLAY_STEP_UP, UiEventType.OVERLAY_STEP_DOWN) and payload.get("step") is None:
         payload["step"] = DEFAULT_OVERLAY_STEP
-    if event.event_type == UiEventType.ADJUST_SETTING and payload.get("delta") not in (-1, 1):
+    if event.event_type in (UiEventType.ADJUST_SETTING, UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS) and payload.get("delta") not in (-1, 1):
         return GuardResult(
             GuardStatus.INVALID_PAYLOAD,
             reason="Invalid setting adjustment delta",
@@ -333,6 +346,15 @@ def guard_ui_event(event: UiEvent, current_state: str = "IDLE_NAV") -> GuardResu
         return GuardResult(
             GuardStatus.IGNORED_IN_STATE,
             reason=f"Settings control ignored in state {current_state}",
+        )
+    if event.event_type in (
+        UiEventType.SELECT_MAIN_MENU_CARD,
+        UiEventType.ACTIVATE_MAIN_MENU_CARD,
+        UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS,
+    ) and current_state != "MAIN_MENU":
+        return GuardResult(
+            GuardStatus.IGNORED_IN_STATE,
+            reason=f"Main menu control ignored in state {current_state}",
         )
 
     normalized_event = UiEvent(
@@ -617,6 +639,7 @@ class NavSolution:
     gps_lost_sec: float = 0.0
     pos_uncertainty_m: float = 0.0
     active_tiles: tuple[tuple[int, int, int], ...] = ()
+    elevation_m: float | None = None
 
 
 def validate_nav_solution(solution: object) -> tuple[bool, NavSolution | None, str]:
@@ -640,6 +663,12 @@ def validate_nav_solution(solution: object) -> tuple[bool, NavSolution | None, s
     )
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) for v in floats):
         return False, None, "Non-finite value detected in NavSolution"
+    if solution.elevation_m is not None and (
+        isinstance(solution.elevation_m, bool)
+        or not isinstance(solution.elevation_m, (int, float))
+        or not math.isfinite(float(solution.elevation_m))
+    ):
+        return False, None, "Invalid elevation in NavSolution"
 
     if not (-90.0 <= float(solution.lat) <= 90.0) or not (-180.0 <= float(solution.lon) <= 180.0):
         return False, None, "Coordinates out of bounds in NavSolution"
@@ -666,6 +695,7 @@ def validate_nav_solution(solution: object) -> tuple[bool, NavSolution | None, s
         gps_lost_sec=float(solution.gps_lost_sec),
         pos_uncertainty_m=float(solution.pos_uncertainty_m),
         active_tiles=tuple(tiles_list),
+        elevation_m=None if solution.elevation_m is None else float(solution.elevation_m),
     )
     return True, sanitized, ""
 
@@ -721,6 +751,46 @@ class RenderSnapshot:
     pan_active: bool = False
     pan_offset_px: tuple[float, float] = (0.0, 0.0)
     settings_selection: SettingKey = SettingKey.BRIGHTNESS
+    page: str = "MAP"
+    elevation_m: float | None = None
+    boot_progress: float = 0.0
+    recording_elapsed_sec: float = 0.0
+    power_level: str = "NORMAL"
+    main_menu_selection: MainMenuCard = MainMenuCard.NAVIGATION
+    clock_hhmm: str | None = None
+
+    @property
+    def battery_pct(self) -> int:
+        return self.batt_pct
+
+
+def clock_hhmm_from_timestamp(timestamp: object, *, elapsed_sec: float = 0.0) -> str | None:
+    """Format a UTC timestamp or deterministic simulation time as HH:MM."""
+    if isinstance(timestamp, datetime):
+        try:
+            utc = (timestamp.astimezone(timezone.utc) if timestamp.utcoffset() is not None
+                   else timestamp.replace(tzinfo=timezone.utc))
+            seconds = (utc - datetime(1970, 1, 1, tzinfo=timezone.utc)).total_seconds()
+        except (OverflowError, ValueError):
+            return None
+    elif isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+        try:
+            seconds = float(timestamp)
+        except OverflowError:
+            return None
+    else:
+        return None
+    if (not math.isfinite(seconds) or isinstance(elapsed_sec, bool)
+            or not isinstance(elapsed_sec, (int, float))):
+        return None
+    try:
+        if not math.isfinite(elapsed_sec):
+            return None
+    except OverflowError:
+        return None
+    day_seconds = (seconds % 86400 + elapsed_sec % 86400) % 86400
+    total_minutes = int(day_seconds // 60)
+    return f"{total_minutes // 60:02d}:{total_minutes % 60:02d}"
 
 
 def _validated_pan_offset(pan_offset_px: object) -> tuple[float, float]:
@@ -749,6 +819,13 @@ def _validated_setting_key(setting: object) -> SettingKey:
     raise ValueError(f"Invalid settings selection: {setting!r}")
 
 
+def _validated_main_menu_card(card: MainMenuCard | str) -> MainMenuCard:
+    try:
+        return MainMenuCard(card)
+    except ValueError as exc:
+        raise ValueError(f"Invalid main_menu_selection: {card!r}") from exc
+
+
 def build_render_snapshot(
     solution: NavSolution | None,
     *,
@@ -764,8 +841,22 @@ def build_render_snapshot(
     pan_offset_px: tuple[float, float] = (0.0, 0.0),
     settings_selection: SettingKey = SettingKey.BRIGHTNESS,
     fallback_snapshot: RenderSnapshot | None = None,
+    recording_elapsed_sec: float = 0.0,
+    power_level: str = "NORMAL",
+    main_menu_selection: MainMenuCard | str = MainMenuCard.NAVIGATION,
+    clock_hhmm: str | None = None,
 ) -> RenderSnapshot:
     """מרכיב RenderSnapshot קשיח מ-NavSolution ומצב המערכת, עם fallback בטוח בעת שגיאת פלט."""
+    if (isinstance(recording_elapsed_sec, bool)
+            or not isinstance(recording_elapsed_sec, (int, float))
+            or not math.isfinite(recording_elapsed_sec)
+            or recording_elapsed_sec < 0):
+        raise ValueError("recording_elapsed_sec must be finite and non-negative")
+    if power_level not in ("NORMAL", "LOW_POWER", "SAFE_MODE"):
+        raise ValueError(f"Invalid power_level: {power_level!r}")
+    if clock_hhmm is not None and not isinstance(clock_hhmm, str):
+        raise ValueError("clock_hhmm must be a string or None")
+    clean_main_menu_selection = _validated_main_menu_card(main_menu_selection)
     if solution is None:
         if fallback_snapshot is not None:
             return fallback_snapshot
@@ -777,6 +868,10 @@ def build_render_snapshot(
             gps_status=NavGpsStatus.NAV_FAIL,
             map_orientation=map_orientation.value if isinstance(map_orientation, MapOrientation) else str(map_orientation),
             rec_state=str(rec_state),
+            recording_elapsed_sec=float(recording_elapsed_sec),
+            power_level=power_level,
+            main_menu_selection=clean_main_menu_selection,
+            clock_hhmm=clock_hhmm,
             brightness_pct=max(0, min(100, int(brightness_pct))),
             zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
             active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,
@@ -811,9 +906,14 @@ def build_render_snapshot(
         heading_deg=clean.heading_deg,
         map_orientation=orient_str,
         rec_state=str(rec_state),
+        recording_elapsed_sec=float(recording_elapsed_sec),
+        power_level=power_level,
+        main_menu_selection=clean_main_menu_selection,
+        clock_hhmm=clock_hhmm,
         distance_km=clean.distance_km,
         speed_kmh=clean.speed_kmh,
         elev_gain_m=clean.elev_gain_m,
+        elevation_m=clean.elevation_m,
         brightness_pct=max(0, min(100, int(brightness_pct))),
         zoom=max(ZOOM_MIN_LEVEL, min(ZOOM_MAX_LEVEL, int(zoom))),
         active_overlay=active_overlay if isinstance(active_overlay, OverlayType) else OverlayType.NONE,

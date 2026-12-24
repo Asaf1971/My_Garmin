@@ -1,0 +1,597 @@
+"""Build and compare desktop C++ contracts with Python.
+
+Run from the repository root with its Python dependencies and CMake installed:
+    .venv\\Scripts\\python.exe cpp_core_parity\\verify_comm_and_io.py
+
+UdpIngress consumes already-received datagrams; it does not own a socket.
+Snapshot tile z values are zoom indices (zoom - 11). NMEA uses caller-supplied
+sequence/time, selects the last valid RMC/GGA sentence, and defaults fields not
+present in that sentence to zero; it does not merge fixes across datagrams.
+Tick zooms round ties to even and clamp to 11..16. Snapshot headings must be
+below 360, while NavSolution headings are normalized modulo 360. C++ solution
+validation additionally rejects duplicate or more than five tiles; Python's
+NavSolution validator currently accepts those lists.
+"""
+
+import json
+import math
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from amoled_Pysim.comm_and_io import (
+    GpsSample, MapOrientation, NavSolution, NavSolutionGuard, NavTickInput,
+    validate_gps_sample, validate_nav_solution, validate_nav_tick_input,
+)
+from amoled_Pysim.gps_udp_receiver import parse_nmea_sentence
+from amoled_Pysim.nav_core import NavigationEngine
+from amoled_Pysim import nav_core
+from amoled_Pysim.nav_udp_protocol import parse_nav_datagram
+from amoled_Pysim.hybrid_udp import snapshot_payload
+from amoled_Pysim.step_schedular import StepScheduler
+
+
+HARNESS = r"""
+#include "comm_and_io.h"
+#include "nav_core.h"
+#include "step_schedular.h"
+#include "geometry.h"
+#include "render_selection.h"
+#include "rtc_clock.h"
+#include "tile_cache.h"
+#include <cstdlib>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+using namespace core;
+double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+int main() {
+    std::cout << std::setprecision(17);
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream input(line);
+        std::vector<std::string> p;
+        std::string s;
+        while (std::getline(input, s, '|')) p.push_back(s);
+        if (p[0] == "RTC") {
+            uint8_t r[7] = {static_cast<uint8_t>(num(p[1])), 0, 0, 0,
+                            static_cast<uint8_t>(num(p[2])),
+                            static_cast<uint8_t>(num(p[3])),
+                            static_cast<uint8_t>(num(p[4]))};
+            char label[6];
+            const auto status = rtc_clock::decode(r, label);
+            std::cout << rtc_clock::statusText(status) << '|' << label;
+        } else if (p[0] == "T") {
+            NavTickInput t, clean;
+            t.dt_sec=num(p[1]); t.sim_time_sec=num(p[2]); t.zoom_level=num(p[3]);
+            t.pan_offset_px={{num(p[4]),num(p[5])}};
+            t.map_orientation=p[6]=="HEAD_UP" ? MapOrientation::HEAD_UP :
+                p[6]=="NORTH_UP" ? MapOrientation::NORTH_UP : static_cast<MapOrientation>(9);
+            t.pan_active=p[7]=="1";
+            GpsSample good; good.source="UDP"; good.bearing_deg=-15;
+            t.gps_samples={good, good}; t.gps_samples[1].valid=false;
+            std::size_t rejected=0; std::string error;
+            bool ok=validate_nav_tick_input(t,clean,rejected,error);
+            std::cout << ok;
+            if (ok) std::cout << '|' << clean.zoom_level << '|' << rejected << '|'
+                              << clean.gps_samples[0].bearing_deg;
+        } else if (p[0] == "S") {
+            NavSolution t, clean; std::string error;
+            t.heading_deg=num(p[1]); t.lat=num(p[2]); t.gps_lost_sec=num(p[3]);
+            t.gps_status=p[4]=="GPS" ? NavGpsStatus::GPS : p[4]=="IMU" ?
+                NavGpsStatus::IMU : p[4]=="NAV_FAIL" ? NavGpsStatus::NAV_FAIL : static_cast<NavGpsStatus>(9);
+            bool ok=validate_nav_solution(t,clean,error);
+            std::cout << ok;
+            if (ok) std::cout << '|' << clean.heading_deg;
+        } else if (p[0] == "Z") {
+            int zoom = -1;
+            bool ok = clamp_zoom(num(p[1]), zoom);
+            std::cout << ok;
+            if (ok) std::cout << '|' << zoom << '|' << clamp_zoom(zoom);
+        } else if (p[0] == "K") {
+            NavSolution t, clean; std::string error;
+            for (int i=0; i<std::stoi(p[1]); ++i) t.active_tiles.emplace_back(3,i,0);
+            if (p[2]=="1" && t.active_tiles.size()>1) t.active_tiles.back()=t.active_tiles.front();
+            NavSolutionGuard guard;
+            auto first=guard.accept_or_fallback(NavSolution{});
+            bool ok=validate_nav_solution(t,clean,error);
+            auto result=guard.accept_or_fallback(t);
+            std::cout << ok << '|' << (ok || !error.empty()) << '|' << bool(first)
+                      << '|' << bool(result) << '|' << guard.fault_count;
+        } else if (p[0] == "Q") {
+            StepScheduler scheduler;
+            scheduler.set_map_orientation(MapOrientation::NORTH_UP);
+            bool immediate=scheduler.navigation_engine.map_orientation==MapOrientation::NORTH_UP;
+            scheduler.state_machine.update(1);
+            scheduler.state_machine.transition_to(SystemState::NAV_RECORDING);
+            scheduler.state_machine.apply_touch_pan(12,-7);
+            std::vector<RoutePoint> route(1);
+            auto a=scheduler.run_step(1,5,true,false,route);
+            bool first=scheduler.map_orientation==MapOrientation::HEAD_UP &&
+                scheduler.navigation_engine.map_orientation==MapOrientation::HEAD_UP &&
+                a.snapshot.map_orientation=="HEAD_UP";
+            bool fields=a.snapshot.pan_active && a.snapshot.pan_offset_px[0]==12 &&
+                a.snapshot.pan_offset_px[1]==-7 && a.snapshot.active_overlay==OverlayType::NONE &&
+                a.snapshot.settings_selection==SettingKey::BRIGHTNESS && scheduler.sim_time_sec==5;
+            auto b=scheduler.run_step(1,6,true,false,route);
+            bool second=scheduler.map_orientation==MapOrientation::NORTH_UP &&
+                scheduler.navigation_engine.map_orientation==MapOrientation::NORTH_UP &&
+                b.snapshot.map_orientation=="NORTH_UP";
+            std::cout << immediate << '|' << first << '|' << fields << '|' << second;
+        } else if (p[0] == "G") {
+            GpsSample t, clean;
+            t.source="UDP"; t.bearing_deg=num(p[1]); t.lat=num(p[2]); t.valid=p[3]=="1";
+            bool ok=normalize_gps_sample(t,clean); std::cout << ok;
+            if (ok) std::cout << '|' << clean.bearing_deg;
+        } else if (p[0] == "F") {
+            NavSolution t; t.heading_deg=370;
+            NavSolutionGuard guard;
+            auto a=guard.accept_or_fallback(t); t.lat=100;
+            auto b=guard.accept_or_fallback(t);
+            std::cout << bool(a) << '|' << bool(b) << '|' << b->heading_deg << '|' << guard.fault_count;
+        } else if (p[0] == "E") {
+            NavigationEngine engine;
+            NavTickInput t; t.zoom_level=num(p[1]); t.map_orientation=p[2]=="HEAD_UP" ?
+                MapOrientation::HEAD_UP : MapOrientation::NORTH_UP;
+            t.pan_active=p[3]=="1"; t.pan_offset_px={{num(p[4]),num(p[5])}};
+            GpsSample g; g.seq=1; g.lat=32.794; g.lon=34.9896; g.bearing_deg=num(p[6]);
+            t.gps_samples={g};
+            auto result=engine.step(t);
+            std::cout << result.heading_deg;
+            for (auto k : result.active_tiles)
+                std::cout << '|' << std::get<0>(k) << ',' << std::get<1>(k) << ',' << std::get<2>(k);
+        } else if (p[0] == "U") {
+            UdpIngress ingress(p[1]=="H" ? UdpIngressMode::HYBRID_SNAPSHOT : UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(p[2], 7, 42, result, error);
+            std::cout << ok;
+            if (ok && result.snapshot) {
+                const auto& a=*result.snapshot;
+                std::cout << '|' << a.zoom << '|' << a.map_orientation << '|' << a.heading_deg
+                          << '|' << a.pan_active << '|' << a.pan_offset_px[0] << '|' << a.pan_offset_px[1]
+                          << '|' << int(a.active_overlay) << '|' << int(a.settings_selection)
+                          << '|' << a.state << '|' << a.batt_pct << '|' << a.charger_connected
+                          << '|' << gps_status_name(a.gps_status) << '|' << a.gps_lost_sec
+                          << '|' << a.pos_uncertainty_m << '|' << a.lat << '|' << a.lon
+                          << '|' << a.rec_state << '|' << a.distance_km << '|' << a.speed_kmh
+                          << '|' << a.elev_gain_m << '|' << a.brightness_pct;
+                for (auto k : result.active_tiles)
+                    std::cout << '|' << std::get<0>(k) << ',' << std::get<1>(k) << ',' << std::get<2>(k);
+            } else if (ok && result.gps_sample) {
+                const auto& g=*result.gps_sample;
+                std::cout << '|' << g.seq << '|' << g.timestamp_sec << '|' << g.lat << '|' << g.lon
+                          << '|' << g.alt_m << '|' << g.speed_mps << '|' << g.bearing_deg
+                          << '|' << validate_gps_sample(g);
+            }
+        } else if (p[0] == "X") {
+            auto pixel=hybrid_map::tilePixel(static_cast<float>(num(p[1])),
+                                             static_cast<float>(num(p[2])));
+            std::cout << pixel.dx << '|' << pixel.dy << '|' << pixel.offset;
+        } else if (p[0] == "Y") {
+            TileKey center{3,int(num(p[1])),int(num(p[2]))};
+            TileKey key{3,int(num(p[3])),int(num(p[4]))};
+            auto tile=hybrid_map::resolveTile(key,center,int(num(p[5])),int(num(p[6])),14);
+            std::cout << tile.valid << '|' << tile.x << '|' << tile.y;
+        } else if (p[0] == "R") {
+            RenderSnapshot s;
+            s.lat=num(p[1]); s.lon=num(p[2]); s.zoom=int(num(p[3]));
+            s.heading_deg=num(p[4]); s.map_orientation=p[5];
+            s.pan_active=p[6]=="1"; s.pan_offset_px={{num(p[7]),num(p[8])}};
+            auto g=hybrid_map::geometry(s);
+            auto point=hybrid_map::positionOnScreen(s,g);
+            std::cout << std::lround(point.x) << '|' << std::lround(point.y);
+        } else if (p[0] == "P") {
+            RenderSnapshot s;
+            s.lat=num(p[1]); s.lon=num(p[2]); s.zoom=int(num(p[3]));
+            s.heading_deg=num(p[4]); s.map_orientation=p[5];
+            s.pan_active=p[6]=="1"; s.pan_offset_px={{num(p[7]),num(p[8])}};
+            auto g=hybrid_map::geometry(s);
+            std::cout << g.centerX << '|' << g.centerY;
+        } else if (p[0] == "V") {
+            RenderSnapshot s;
+            s.lat=num(p[1]); s.lon=num(p[2]); s.zoom=int(num(p[3]));
+            s.heading_deg=num(p[4]); s.map_orientation=p[5];
+            s.pan_active=p[6]=="1"; s.pan_offset_px={{num(p[7]),num(p[8])}};
+            auto g=hybrid_map::geometry(s);
+            std::vector<hybrid_map::CacheKey> selected;
+            bool ok=nav_render::select_render_tiles(s,g,selected,16);
+            unsigned gaps=0;
+            float centerX=static_cast<float>((g.tileX-g.centerX)*hybrid_map::kTileSize);
+            float centerY=static_cast<float>((g.tileY-g.centerY)*hybrid_map::kTileSize);
+            float dxX=static_cast<float>(g.cosine*g.scale);
+            float dxY=static_cast<float>(g.sine*g.scale);
+            for (int y=0;y<hybrid_map::kHeight;++y) {
+                float sy=static_cast<float>(y-hybrid_map::kHeight/2);
+                float rowX=centerX-dxY*sy;
+                float rowY=centerY+dxX*sy;
+                for (int x=0;x<hybrid_map::kWidth;++x) {
+                    float sx=static_cast<float>(x-hybrid_map::kWidth/2);
+                    auto pixel=hybrid_map::tilePixel(rowX+dxX*sx,rowY+dxY*sx);
+                    int tx=g.centerX+pixel.dx, ty=g.centerY+pixel.dy;
+                    if (tx>=0 && ty>=0 && tx<(1<<s.zoom) && ty<(1<<s.zoom) &&
+                        std::find(selected.begin(),selected.end(),
+                                  hybrid_map::CacheKey{s.zoom,tx,ty})==selected.end()) ++gaps;
+                }
+            }
+            std::cout << ok << '|' << (selected.size()<=16) << '|' << gaps;
+        } else if (p[0] == "J") {
+            hybrid_map::TileCache<32> cache;
+            bool hit=false;
+            std::vector<hybrid_map::CacheKey> pinned;
+            for (int i=0;i<32;++i) {
+                int slot=cache.acquire({14,i,0},pinned,hit);
+                if (slot>=0) cache.commit(slot);
+            }
+            pinned={{14,0,0},{14,32,0}};
+            int slot=cache.acquire({14,32,0},pinned,hit);
+            std::cout << (slot==1) << '|' << cache.evictions << '|'
+                      << cache.pinned_eviction_attempts;
+        } else if (p[0] == "I") {
+            hybrid_map::TileCache<2> cache;
+            bool hit=false;
+            std::vector<hybrid_map::CacheKey> pinned;
+            int a=cache.acquire({14,0,0},pinned,hit); cache.commit(a);
+            int b=cache.acquire({14,1,0},pinned,hit); cache.commit(b);
+            cache.acquire({14,0,0},pinned,hit);
+            bool hit_promoted=hit;
+            pinned={{14,0,0},{14,1,0}};
+            int blocked=cache.acquire({14,2,0},pinned,hit);
+            pinned.clear();
+            int evicted=cache.acquire({14,2,0},pinned,hit);
+            std::cout << hit_promoted << '|' << (blocked==-1) << '|'
+                      << (evicted==b) << '|' << cache.evictions;
+        } else if (p[0] == "C") {
+            NavigationStateMachine machine;
+            machine.update(1.0);
+            bool entered=machine.transition_to(SystemState::NAV_RECORDING);
+            std::vector<double> pan={12.0,-8.0};
+            bool panned=machine.handle_event("PAN",&pan);
+            std::vector<double> zoom={16.0}, bad_zoom={17.0};
+            bool zoomed=machine.handle_event("SET_ZOOM_LEVEL",&zoom);
+            bool rejected_zoom=!machine.handle_event("SET_ZOOM_LEVEL",&bad_zoom);
+            std::vector<double> orientation={0.0};
+            bool oriented=machine.handle_event("SET_MAP_ORIENTATION",&orientation);
+            bool recentered=machine.handle_event("RECENTER") && !machine.pan_active;
+            std::cout << entered << '|' << panned << '|' << zoomed << '|'
+                      << rejected_zoom << '|' << oriented << '|' << recentered << '|'
+                      << machine.zoom_level << '|'
+                      << static_cast<int>(machine.map_orientation);
+        } else if (p[0] == "A") {
+            int zoom=-1;
+            bool accepted=zoom_level_from_test_index(int(num(p[1])),zoom);
+            std::cout << accepted << '|' << zoom;
+        } else if (p[0] == "N") {
+            UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(p[1],0,0,result,error);
+            std::cout << ok;
+            if (ok) {
+                std::cout << '|' << bool(result.render_tiles);
+                if (result.render_tiles) for (auto key : *result.render_tiles)
+                    std::cout << '|' << std::get<0>(key) << ',' << std::get<1>(key) << ',' << std::get<2>(key);
+            }
+        } else if (p[0] == "M") {
+            UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(p[1],0,0,result,error);
+            std::cout << ok;
+            if (ok) std::cout << '|' << result.boot_id << '|' << result.seq
+                              << '|' << result.has_fix << '|' << result.active_tiles.size();
+        } else if (p[0] == "B") {
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(p[1] + "\r\n" + p[2] + "\r\n", 7, 42, result, error);
+            std::cout << ok;
+            if (ok) std::cout << '|' << result.gps_sample->alt_m;
+        } else if (p[0] == "W") {
+            UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
+            UdpIngressResult r; std::string e;
+            bool first=ingress.parse(p[1], 7, 42, r, e) && bool(r.snapshot);
+            ingress.set_mode(UdpIngressMode::RAW_GPS_FOR_CORE);
+            bool second=ingress.parse(p[2], 7, 42, r, e) && bool(r.gps_sample) && !r.snapshot;
+            ingress.set_mode(UdpIngressMode::HYBRID_SNAPSHOT);
+            bool rejected=!ingress.parse(p[2], 7, 42, r, e) && !r.snapshot && !r.gps_sample && !e.empty();
+            std::cout << first << '|' << second << '|' << rejected;
+        }
+        std::cout << std::endl;
+    }
+}
+"""
+
+
+def build_harness(directory):
+    source = directory / "harness.cpp"
+    source.write_text(HARNESS, encoding="utf-8")
+    root = str(ROOT / "cpp_core_parity")
+    (directory / "CMakeLists.txt").write_text(
+        'cmake_minimum_required(VERSION 3.16)\nproject(check LANGUAGES CXX)\n'
+        'set(CMAKE_CXX_STANDARD 17)\n'
+        f'file(TO_CMAKE_PATH [[{root}]] CORE)\n'
+        'add_executable(check harness.cpp "${CORE}/comm_and_io.cpp" "${CORE}/nav_core.cpp" '
+        '"${CORE}/state_machine.cpp" "${CORE}/step_schedular.cpp")\n'
+        'target_include_directories(check PRIVATE "${CORE}")\n',
+        encoding="utf-8",
+    )
+    with (directory / "CMakeLists.txt").open("a", encoding="utf-8") as cmake:
+        cmake.write(f'target_include_directories(check PRIVATE [[{ROOT / "hw" / "esp32_amoled_v2" / "src" / "hybrid_amoled"}]])\n')
+        cmake.write(f'target_include_directories(check PRIVATE [[{ROOT / "hw" / "esp32_amoled_v2" / "src" / "navigation_render"}]])\n')
+    subprocess.run(["cmake", "-S", str(directory), "-B", str(directory / "build")],
+                   check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["cmake", "--build", str(directory / "build"), "--config", "Release"],
+                   check=True, stdout=subprocess.DEVNULL)
+    for candidate in (directory / "build" / "Release" / "check.exe",
+                      directory / "build" / "check", directory / "build" / "check.exe"):
+        if candidate.exists():
+            return candidate
+    raise RuntimeError("C++ test executable not found")
+
+
+def run():
+    failures = 0
+    count = 0
+    with tempfile.TemporaryDirectory(prefix="comm_parity_") as tmp:
+        exe = build_harness(Path(tmp))
+        with subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              text=True, bufsize=1) as proc:
+            def check(label, request, expected):
+                nonlocal failures, count
+                proc.stdin.write(request + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError(f"C++ harness terminated during {label}")
+                actual = line.strip().split("|")
+                count += 1
+                if actual != [str(item) for item in expected]:
+                    failures += 1
+                    print(f"FAIL {label}: Python={expected!r}, C++={actual!r}")
+
+            for name, control, seconds, minute, hour, status, label in [
+                ("midnight", 0x00, 0x00, 0x00, 0x00, "available", "00:00"),
+                ("late evening", 0x00, 0x59, 0x59, 0x23, "available", "23:59"),
+                ("12 AM", 0x02, 0x00, 0x34, 0x12, "available", "00:34"),
+                ("12 PM", 0x02, 0x00, 0x34, 0x32, "available", "12:34"),
+                ("1 PM", 0x02, 0x00, 0x05, 0x21, "available", "13:05"),
+                ("stopped", 0x20, 0, 0, 0, "clock stopped", "--:--"),
+                ("oscillator stopped", 0, 0x80, 0, 0, "oscillator stopped; set the RTC", "--:--"),
+                ("invalid BCD", 0, 0, 0x1a, 0, "invalid time registers", "--:--"),
+                ("invalid minute", 0, 0, 0x60, 0, "invalid time registers", "--:--"),
+                ("invalid second", 0, 0x60, 0, 0, "invalid time registers", "--:--"),
+                ("invalid 24-hour", 0, 0, 0, 0x24, "invalid time registers", "--:--"),
+                ("invalid 12-hour", 0x02, 0, 0, 0, "invalid time registers", "--:--"),
+                ("reserved bit", 0, 0, 0x80, 0, "invalid time registers", "--:--"),
+            ]:
+                check("RTC " + name, f"RTC|{control}|{seconds}|{minute}|{hour}", [status, label])
+
+            sample = GpsSample("UDP", 0, 0, 0, 0, bearing_deg=-15)
+            for dt, sim, zoom, pan, orient, active in [
+                (1, 0, 14, (0, 0), "HEAD_UP", False),
+                (1, 0, 10, (3, -4), "NORTH_UP", True),
+                (1, 0, 17, (0, 0), "HEAD_UP", True),
+                (1, 0, 12.5, (0, 0), "HEAD_UP", False),
+                (1, 0, 13.5, (0, 0), "NORTH_UP", False),
+                (1, 0, 14.5, (0, 0), "HEAD_UP", False),
+                (1, 0, 14.4999, (0, 0), "HEAD_UP", False),
+                (1, 0, 14.5001, (0, 0), "NORTH_UP", False),
+                (0, 0, 14, (0, 0), "HEAD_UP", False),
+                (math.nan, 0, 14, (0, 0), "HEAD_UP", False),
+                (1, math.inf, 14, (0, 0), "HEAD_UP", False),
+                (1, 0, math.nan, (0, 0), "HEAD_UP", False),
+                (1, 0, 14, (math.inf, 0), "HEAD_UP", False),
+                (1, 0, 14, (0, math.nan), "NORTH_UP", True),
+                (1, 0, 14, (0, 0), "BAD", False),
+            ]:
+                tick = NavTickInput(dt, sim, (sample, GpsSample("UDP", 0, 0, 0, 0, valid=False)),
+                                    orient, zoom, pan, active)
+                py = validate_nav_tick_input(tick)
+                expected = [int(py.valid)]
+                if py.valid:
+                    expected += [py.tick_input.zoom_level, py.rejected_samples,
+                                 int(py.tick_input.gps_samples[0].bearing_deg)]
+                request = f"T|{dt}|{sim}|{zoom}|{pan[0]}|{pan[1]}|{orient}|{int(active)}"
+                check(request, request, expected)
+
+            for zoom in (10, 11, 12.5, 13.5, 14.4999, 14.5, 14.5001, 15.5, 16, 17,
+                         math.inf, math.nan):
+                result = validate_nav_tick_input(NavTickInput(1, 0, zoom_level=zoom))
+                expected = ([1, result.tick_input.zoom_level, result.tick_input.zoom_level]
+                            if result.valid else [0])
+                check(f"clamp zoom {zoom}", f"Z|{zoom}", expected)
+
+            for heading, lat, lost, status in [
+                (375, 90, 0, "GPS"), (-15, -90, 1, "IMU"),
+                (math.inf, 0, 0, "GPS"), (0, math.nan, 0, "GPS"),
+                (0, 91, 0, "GPS"), (0, 0, -1, "GPS"), (0, 0, 0, "BAD"),
+            ]:
+                py = validate_nav_solution(NavSolution(lat, 0, 0, heading, gps_status=status, gps_lost_sec=lost))
+                expected = [int(py[0])] + ([int(py[1].heading_deg)] if py[0] else [])
+                req = f"S|{heading}|{lat}|{lost}|{status}"
+                check(req, req, expected)
+            for bearing, lat, valid in [(375, 90, True), (-15, -90, True),
+                                        (math.nan, 0, True), (0, 91, True), (0, 0, False)]:
+                py = validate_gps_sample(GpsSample("UDP", 0, 0, lat, 0, bearing_deg=bearing, valid=valid))
+                expected = [int(py.accepted)] + ([int(py.sample.bearing_deg)] if py.accepted else [])
+                req = f"G|{bearing}|{lat}|{int(valid)}"
+                check(req, req, expected)
+            guard = NavSolutionGuard()
+            first = guard.accept_or_fallback(NavSolution(0, 0, 0, 370))
+            second = guard.accept_or_fallback(NavSolution(100, 0, 0, 0))
+            check("solution fallback", "F", [int(first is not None), int(second is not None),
+                                            int(second.heading_deg), guard.fault_count])
+            for size, duplicate, accepted in [(0, 0, 1), (5, 0, 1), (6, 0, 0), (2, 1, 0)]:
+                check("solution tiles", f"K|{size}|{duplicate}",
+                      [accepted, 1, 1, 1, 1 - accepted])
+            check("scheduler orientation and snapshot", "Q", [1, 1, 1, 1])
+            check("cache skips pinned LRU", "J", [1, 1, 0])
+            check("cache all pinned and LRU promotion", "I", [1, 1, 1, 1])
+            check("hardware state-machine controls", "C",
+                  [1, 1, 1, 1, 1, 1, 16, 1])
+            for index in range(-1, 7):
+                zoom = 11 + index if 0 <= index <= 5 else -1
+                check("hardware zoom index", f"A|{index}",
+                      [int(0 <= index <= 5), zoom])
+            for lat, lon, zoom, heading, orientation, pan, px, py in [
+                (32.750578, 35.243729, 14, 0, "NORTH_UP", 0, 0, 0),
+                (32.750578, 35.243729, 14, 73, "HEAD_UP", 0, 0, 0),
+                (32.750578, 35.243729, 14, 212, "HEAD_UP", 1, 320, -270),
+                (32.750578, 35.243729, 16, 315, "HEAD_UP", 1, -190, 310),
+            ]:
+                check("firmware viewport tile set",
+                      f"V|{lat}|{lon}|{zoom}|{heading}|{orientation}|{pan}|{px}|{py}",
+                      [1, 1, 0])
+            for x, y, dx, dy, offset in [
+                (0, 0, 0, 0, 0), (255, 255, 0, 0, 65535),
+                (0, -1, 0, -1, 65280), (0, 256, 0, 1, 0),
+                (256, 0, 1, 0, 0), (-1, 0, -1, 0, 255),
+                (-1, -1, -1, -1, 65535), (512, 0, 2, 0, 0),
+                (0, -257, 0, -2, 65280), (-0.000001, 0, -1, 0, 255),
+            ]:
+                check("tile pixel lookup", f"X|{x}|{y}", [dx, dy, offset])
+            for center, key, osm_center, expected in [
+                ((0, 0), (0, 0), (500, 600), (1, 500, 600)),
+                ((0, 0), (-1, 0), (500, 600), (1, 499, 600)),
+                ((0, 0), (0, -1), (500, 600), (1, 500, 601)),
+                ((0, 0), (-1, -1), (500, 600), (1, 499, 601)),
+                ((0, 0), (0, 1), (500, 600), (1, 500, 599)),
+                ((-2, 3), (-3, 2), (500, 600), (1, 499, 601)),
+                ((0, 0), (-1, 0), (0, 600), (0, -1, -1)),
+                ((-2147483648, 0), (2147483647, 0), (500, 600), (0, -1, -1)),
+            ]:
+                check("local to OSM tile", f"Y|{center[0]}|{center[1]}|{key[0]}|{key[1]}|{osm_center[0]}|{osm_center[1]}",
+                      list(expected))
+            for heading, orient, active, px, py, expected in [
+                (0, "NORTH_UP", 0, 100, -50, (184, 224)),
+                (45, "HEAD_UP", 0, 100, -50, (184, 224)),
+                (0, "NORTH_UP", 1, 100, -50, (284, 174)),
+                (90, "HEAD_UP", 1, 100, -50, (84, 274)),
+                (45, "HEAD_UP", 1, -70, 30, (214, 294)),
+            ]:
+                check("GPS position on screen",
+                      f"R|32.794|34.9896|14|{heading}|{orient}|{active}|{px}|{py}", list(expected))
+            for zoom, heading, orient, active, px, py in [
+                (11, 0, "NORTH_UP", False, 0, 0),
+                (14, 45, "HEAD_UP", True, 80, -60),
+                (14, 45, "NORTH_UP", True, 80, -60),
+                (16, 359, "HEAD_UP", True, -190, 125),
+            ]:
+                lat, lon, _ = nav_core.compute_look_point_from_pan(
+                    32.794, 34.9896, (px, py) if active else (0, 0), zoom - 11,
+                    368, orient == "HEAD_UP", heading)
+                x, y, _, _ = nav_core.resolve_center_tile_and_anchor(lat, lon, zoom)
+                check("OSM geometry", f"P|32.794|34.9896|{zoom}|{heading}|{orient}|{int(active)}|{px}|{py}", [x, y])
+
+            for zoom, orient, active, px, py, bearing in [
+                (10, "HEAD_UP", True, 220, -140, 90),
+                (17, "NORTH_UP", True, -190, 125, 270),
+                (14, "HEAD_UP", False, 80, -60, 45),
+                (14, "HEAD_UP", True, 80, -60, 45),
+                (14, "NORTH_UP", True, 80, -60, 45),
+            ]:
+                engine = NavigationEngine()
+                result = engine.step(NavTickInput(1, 0, (GpsSample("GPX", 1, 0, 32.794, 34.9896,
+                                                                 bearing_deg=bearing),),
+                                                  MapOrientation(orient), zoom, (px, py), active))
+                req = f"E|{zoom}|{orient}|{int(active)}|{px}|{py}|{bearing}"
+                proc.stdin.write(req + "\n")
+                proc.stdin.flush()
+                actual = proc.stdout.readline().strip().split("|")
+                count += 1
+                expected_tiles = [",".join(map(str, key)) for key in result.active_tiles]
+                if not math.isclose(float(actual[0]), result.heading_deg, abs_tol=1e-10) or actual[1:] != expected_tiles:
+                    failures += 1
+                    print(f"FAIL tiles {req}: Python={result.heading_deg, expected_tiles}, C++={actual}")
+
+            snapshot = dict(version=1, msg_type="NAV_RENDER_SNAPSHOT", boot_id=1, seq=7,
+                            sim_time_sec=42, active_tiles=[[3, 0, 0], [3, 1, -1]],
+                            lat=32, lon=34, speed_kmh=5, heading_deg=359,
+                            distance_km=1, elev_gain_m=2, gps_status="GPS", gps_lost_sec=0,
+                            pos_uncertainty_m=2, state="NAV_RECORDING", zoom=14,
+                            map_orientation="HEAD_UP", pan_active=True, pan_offset_px=[80, -60],
+                            rec_state="RECORDING", brightness_pct=80, active_overlay="ZOOM",
+                            settings_selection="MAP_ORIENTATION", batt_pct=90, charger_connected=False,
+                            has_fix=True, power_simulated=True, track_status="PLAYING")
+            render_snapshot = dict(snapshot, render_tiles=[[14, 9795, 6612], [14, 9796, 6612]])
+            check("shared render tiles", "N|" + json.dumps(render_snapshot, separators=(",", ":")),
+                  [1, 1, "14,9795,6612", "14,9796,6612"])
+            for bad_tiles in ([], [[14, 0, 0]] * 2, [[13, 0, 0]], [[14, -1, 0]],
+                              [[14, i, 0] for i in range(17)]):
+                bad = dict(snapshot, render_tiles=bad_tiles)
+                check("invalid render tiles", "N|" + json.dumps(bad, separators=(",", ":")), [0])
+            nmea = "$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A"
+            for orientation in ("HEAD_UP", "NORTH_UP"):
+                snapshot["map_orientation"] = orientation
+                raw = json.dumps(snapshot, separators=(",", ":"))
+                parsed = parse_nav_datagram(raw.encode())
+                snap = parsed.snapshot
+                expected = [1, snap.zoom, snap.map_orientation, int(snap.heading_deg), int(snap.pan_active),
+                            int(snap.pan_offset_px[0]), int(snap.pan_offset_px[1]), 2, 2,
+                            snap.state, snap.batt_pct, int(snap.charger_connected), snap.gps_status.value,
+                            int(snap.gps_lost_sec), int(snap.pos_uncertainty_m), int(snap.lat),
+                            int(snap.lon), snap.rec_state, int(snap.distance_km), int(snap.speed_kmh),
+                            int(snap.elev_gain_m), snap.brightness_pct]
+                expected += [",".join(map(str, key)) for key in parsed.active_tiles]
+                check("hybrid " + orientation, "U|H|" + raw, expected)
+            extra = dict(snapshot, note="\U0001f30d")
+            check("escaped Unicode", "U|H|" + json.dumps(extra, separators=(",", ":")), expected)
+            real = StepScheduler(route_points=[{"lat": 32, "lon": 34}]).run_step(dt_sec=0.25)
+            hybrid_payload = snapshot_payload(real, 123, 7)
+            check("live sender to C++ ingress",
+                  "M|" + json.dumps(hybrid_payload, separators=(",", ":")),
+                  [1, 123, 7, 1, len(real.solution.active_tiles)])
+            for name, value in [("zoom", 10), ("zoom", 17), ("heading_deg", 360),
+                                ("heading_deg", math.nan), ("pan_offset_px", [1]),
+                                ("pan_offset_px", [1, math.inf]), ("map_orientation", "BAD"),
+                                ("pan_offset_px", [True, 0]), ("settings_selection", "BAD"),
+                                ("scenario", {"id": 0}),
+                                ("active_tiles", [[3, 0, 0]] * 2),
+                                ("active_tiles", [[3, i, 0] for i in range(6)])]:
+                bad = dict(snapshot, **{name: value})
+                raw = json.dumps(bad, separators=(",", ":"))
+                try:
+                    parse_nav_datagram(raw.encode())
+                    accepted = 1
+                except ValueError:
+                    accepted = 0
+                check("invalid snapshot " + name, "U|H|" + raw, [accepted])
+            point = parse_nmea_sentence(nmea)
+            gps = validate_gps_sample(GpsSample("UDP", 7, 42, point["lat"], point["lon"],
+                                                speed_mps=point["speed_mps"], bearing_deg=point["bearing_deg"]))
+            req = "U|R|" + nmea
+            proc.stdin.write(req + "\n")
+            proc.stdin.flush()
+            actual = proc.stdout.readline().strip().split("|")
+            count += 1
+            expected = [1, 7, 42, gps.sample.lat, gps.sample.lon, gps.sample.alt_m, gps.sample.speed_mps,
+                        gps.sample.bearing_deg, 1]
+            if len(actual) != len(expected) or any(
+                not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12)
+                for a, b in zip(actual, expected)
+            ):
+                failures += 1
+                print(f"FAIL NMEA: Python={expected}, C++={actual}")
+            check("invalid NMEA checksum", "U|R|" + nmea[:-2] + "00", [0])
+            check("invalid NMEA fix", "U|R|$GPRMC,123519,V,4807.038,N,01131.000,E,1,1", [0])
+            gga = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,100.0,M,46.9,M,,"
+            gga_point = parse_nmea_sentence(gga)
+            check("multi-sentence NMEA", "B|" + nmea + "|" + gga, [1, int(gga_point["ele"])])
+            check("invalid snapshot JSON", 'U|H|{"version":1', [0])
+            check("mode switch", "W|" + json.dumps(snapshot, separators=(",", ":")) + "|" + nmea, [1, 1, 1])
+            proc.stdin.close()
+        if proc.returncode:
+            raise RuntimeError(f"C++ harness exited with {proc.returncode}")
+    print(f"{'FAIL' if failures else 'PASS'} comm_and_io parity and RTC: {count} checks, {failures} failures")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run())
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"FAIL verification: {exc}", file=sys.stderr)
+        sys.exit(1)
