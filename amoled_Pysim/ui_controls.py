@@ -1,4 +1,4 @@
-"""Validated zoom and overlay controls for the deterministic UI scheduler."""
+"""Validated map and gesture controls for the deterministic UI scheduler."""
 
 import math
 from dataclasses import dataclass
@@ -8,22 +8,22 @@ from typing import TYPE_CHECKING, Callable
 try:
     from . import nav_core
     from .comm_and_io import (
-        BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
         BRIGHTNESS_MIN_PCT,
+        BRIGHTNESS_LEVELS_PCT,
         BOTTOM_LONG_PRESS_MIN_MS,
         BOTTOM_SHORT_MAX_MS,
         BOTTOM_SHORT_MIN_MS,
-        DEFAULT_OVERLAY_TIMEOUT_MS,
         MAP_ACTIVE_STATES,
+        MainMenuCard,
         MapOrientation,
         POWER_ON_HOLD_MIN_MS,
         POWER_OFF_HOLD_MIN_MS,
         TOP_SHORT_MAX_MS,
         TOP_SHORT_MIN_MS,
         TOP_STOP_LONG_MIN_MS,
-        CloseOverlayReason,
         OverlayType,
+        RouteStatus,
         SettingKey,
         UiEvent,
         UiEventType,
@@ -35,22 +35,22 @@ try:
 except ImportError:
     import nav_core
     from comm_and_io import (
-        BRIGHTNESS_LEVELS_PCT,
         BRIGHTNESS_MAX_PCT,
         BRIGHTNESS_MIN_PCT,
+        BRIGHTNESS_LEVELS_PCT,
         BOTTOM_LONG_PRESS_MIN_MS,
         BOTTOM_SHORT_MAX_MS,
         BOTTOM_SHORT_MIN_MS,
-        DEFAULT_OVERLAY_TIMEOUT_MS,
         MAP_ACTIVE_STATES,
+        MainMenuCard,
         MapOrientation,
         POWER_ON_HOLD_MIN_MS,
         POWER_OFF_HOLD_MIN_MS,
         TOP_SHORT_MAX_MS,
         TOP_SHORT_MIN_MS,
         TOP_STOP_LONG_MIN_MS,
-        CloseOverlayReason,
         OverlayType,
+        RouteStatus,
         SettingKey,
         UiEvent,
         UiEventType,
@@ -74,6 +74,50 @@ class UiControlAction(str, Enum):
     HANDLED = "HANDLED"
     SLIDER_DRAG = "SLIDER_DRAG"
     MAP_DRAG = "MAP_DRAG"
+
+
+class HudControl(str, Enum):
+    NONE = "NONE"
+    ZOOM_IN = "ZOOM_IN"
+    ZOOM_OUT = "ZOOM_OUT"
+    RECENTER = "RECENTER"
+    RECORD = "RECORD"
+    SETTINGS = "SETTINGS"
+
+
+@dataclass(frozen=True)
+class HudGestureResult:
+    consumed: bool = False
+    record_duration_ms: int | None = None
+    page: str | None = None
+    restore_pan: tuple[tuple[float, float], bool] | None = None
+    pan_delta: tuple[int, int] | None = None
+
+
+@dataclass
+class _PageGesture:
+    start: tuple[int, int]
+    end: tuple[int, int]
+    started_at_ms: int
+    pan_offset_px: tuple[float, float]
+    pan_active: bool
+    max_dx: int = 0
+    max_dy: int = 0
+    vertical_candidate: bool = False
+
+
+@dataclass
+class _RecordGesture:
+    start: tuple[int, int]
+    started_at_ms: int
+    cancelled: bool = False
+    triggered: bool = False
+
+
+@dataclass
+class _MenuGesture:
+    start: tuple[int, int]
+    end: tuple[int, int]
 
 
 @dataclass
@@ -108,7 +152,12 @@ class _ZoomAnchorContext:
 
 
 MAP_RECENTER_TAP_BOUNDS = (134, 174, 234, 274)
-MAP_PAN_GESTURE_BOUNDS = (45, 40, 323, 390)
+MAP_PAN_GESTURE_BOUNDS = (
+    IMOLED_disp.MAP_VIEWPORT_BOUNDS[0],
+    IMOLED_disp.MAP_VIEWPORT_BOUNDS[1],
+    IMOLED_disp.MAP_VIEWPORT_BOUNDS[2] - 1,
+    IMOLED_disp.MAP_VIEWPORT_BOUNDS[3] - 1,
+)
 POINTER_DRAG_THRESHOLD_PX = 12.0
 DOUBLE_TAP_TIMEOUT_MS = 300
 
@@ -164,19 +213,22 @@ def brightness_pct_from_slider_y(y: int) -> int:
 
 
 class UiControls:
-    """Own validated brightness/zoom controls and transient overlay state."""
+    """Own validated map controls and pointer gestures."""
 
     def __init__(self, zoom_level: int = 14, brightness_pct: int = 100) -> None:
         self._sim_time_sec = 0.0
         self.zoom_level = self._normalize_zoom_level(zoom_level)
         self.brightness_pct = self._normalize_brightness_pct(brightness_pct)
         self.active_overlay = OverlayType.NONE
-        self._overlay_expires_at_sec: float | None = None
-        self._slider_dragging = False
         self._pointer_gesture: _PointerGesture | None = None
         self._last_center_tap_at_ms: int | None = None
         self._zoom_anchor_context: _ZoomAnchorContext | None = None
         self._button_holds: dict[str, _ButtonHoldState] = {}
+        self._page_gesture: _PageGesture | None = None
+        self._record_gesture: _RecordGesture | None = None
+        self._menu_gesture: _MenuGesture | None = None
+        self.main_menu_selection = MainMenuCard.NAVIGATION
+        self._menu_brightness_direction = -1
         self.settings_selection = SettingKey.BRIGHTNESS
 
     def _guard_event(
@@ -210,55 +262,83 @@ class UiControls:
         )
         return int(event.payload["pct"])
 
-    def _validated_open_overlay_event(self, overlay: OverlayType) -> UiEvent:
-        return self._guard_event(
-            UiEventType.OPEN_OVERLAY,
-            {
-                "overlay": overlay,
-                "timeout_ms": DEFAULT_OVERLAY_TIMEOUT_MS,
-            },
-        )
-
-    def _set_overlay_expiration(self, event: UiEvent) -> None:
-        self._overlay_expires_at_sec = (
-            self._sim_time_sec + event.payload["timeout_ms"] / 1000.0
-        )
-
-    def _open_overlay(self, overlay: OverlayType) -> None:
-        event = self._validated_open_overlay_event(overlay)
-        self.active_overlay = event.payload["overlay"]
-        self._set_overlay_expiration(event)
-
-    def _refresh_overlay_timeout(self) -> None:
-        event = self._validated_open_overlay_event(self.active_overlay)
-        self._set_overlay_expiration(event)
-
-    def open_zoom_overlay(self) -> None:
-        self._open_overlay(OverlayType.ZOOM)
-
-    def open_brightness_overlay(self) -> None:
-        self._open_overlay(OverlayType.BRIGHTNESS)
-
-    def close_overlay(self, reason: CloseOverlayReason) -> bool:
-        if not isinstance(reason, CloseOverlayReason):
-            raise ValueError("reason must be a CloseOverlayReason")
-        if self.active_overlay == OverlayType.NONE:
-            return False
-        self._guard_event(
-            UiEventType.CLOSE_OVERLAY,
-            {"reason": reason},
-        )
-        self.active_overlay = OverlayType.NONE
-        self._overlay_expires_at_sec = None
-        self._slider_dragging = False
-        self._pointer_gesture = None
-        self._last_center_tap_at_ms = None
-        return True
-
     def reset_pointer_gesture(self) -> None:
         self._pointer_gesture = None
         self._last_center_tap_at_ms = None
-        self._slider_dragging = False
+        self._menu_gesture = None
+
+    def handle_main_menu_event(
+        self,
+        event_type: UiEventType,
+        payload: dict,
+        state_machine: "NavigationStateMachine",
+        timestamp_ms: int,
+    ) -> bool:
+        event = UiEvent(event_type, timestamp_ms=max(1, timestamp_ms), payload=payload)
+        route = route_ui_event(event, current_state=state_machine.state.value)
+        if route.status == RouteStatus.IGNORED:
+            return False
+        if not route.routed or route.command_type is None:
+            raise ValueError(f"Invalid main menu event: {route.reason}")
+        handled = state_machine.handle_event(route.command_type, dict(route.payload or {}))
+        if handled and event_type == UiEventType.SELECT_MAIN_MENU_CARD:
+            self.main_menu_selection = payload["card"]
+        if handled:
+            self.sync_user_brightness_pct(state_machine.user_brightness_pct)
+        return handled
+
+    def begin_main_menu_pointer(self, position: tuple[int, int]) -> None:
+        self._menu_gesture = _MenuGesture(position, position)
+
+    def update_main_menu_pointer(self, position: tuple[int, int]) -> bool:
+        if self._menu_gesture is None:
+            return False
+        self._menu_gesture.end = position
+        return True
+
+    def finish_main_menu_pointer(
+        self, state_machine: "NavigationStateMachine", timestamp_ms: int,
+    ) -> bool | None:
+        gesture = self._menu_gesture
+        self._menu_gesture = None
+        if gesture is None:
+            return None
+        dx = gesture.end[0] - gesture.start[0]
+        dy = gesture.end[1] - gesture.start[1]
+        cards = tuple(MainMenuCard)
+        if max(abs(dx), abs(dy)) >= 40:
+            index = cards.index(self.main_menu_selection)
+            row, col = divmod(index, 2)
+            if abs(dx) > abs(dy):
+                col = max(0, min(1, col + (1 if dx > 0 else -1)))
+            else:
+                row = max(0, min(1, row + (1 if dy > 0 else -1)))
+            return self.handle_main_menu_event(
+                UiEventType.SELECT_MAIN_MENU_CARD, {"card": cards[row * 2 + col]},
+                state_machine, timestamp_ms,
+            )
+        if math.hypot(dx, dy) >= POINTER_DRAG_THRESHOLD_PX:
+            return True
+        for card in cards:
+            if self._contains(IMOLED_disp.MAIN_MENU_CARD_BOUNDS[card.value], gesture.start):
+                if not self.handle_main_menu_event(
+                    UiEventType.SELECT_MAIN_MENU_CARD, {"card": card}, state_machine, timestamp_ms
+                ):
+                    return False
+                if card == MainMenuCard.SETTINGS:
+                    return True
+                if card == MainMenuCard.BRIGHTNESS:
+                    for action, bounds in IMOLED_disp.MAIN_MENU_BRIGHTNESS_BOUNDS.items():
+                        if self._contains(bounds, gesture.start):
+                            return self.handle_main_menu_event(
+                                UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS,
+                                {"delta": -1 if action == "DECREASE" else 1},
+                                state_machine, timestamp_ms,
+                            )
+                return self.handle_main_menu_event(
+                    UiEventType.ACTIVATE_MAIN_MENU_CARD, {"card": card}, state_machine, timestamp_ms
+                )
+        return True
 
     def sync_user_brightness_pct(self, brightness_pct: int) -> None:
         self.brightness_pct = self._normalize_brightness_pct(brightness_pct)
@@ -305,12 +385,7 @@ class UiControls:
         )
 
     def set_zoom_level(self, zoom_level: int) -> int:
-        level = self._normalize_zoom_level(zoom_level)
-        if self.active_overlay != OverlayType.ZOOM:
-            return self.zoom_level
-
-        self._apply_zoom_level(level)
-        self._refresh_overlay_timeout()
+        self._apply_zoom_level(zoom_level)
         return self.zoom_level
 
     def adjust_zoom_level(self, delta: int) -> int:
@@ -377,6 +452,111 @@ class UiControls:
                 return setting
         return None
 
+    def begin_hud_pointer(
+        self,
+        position: tuple[int, int],
+        *,
+        page: str,
+        navigation_active: bool,
+        timestamp_ms: int,
+        pan_offset_px: tuple[float, float] = (0.0, 0.0),
+        pan_active: bool = False,
+    ) -> HudControl:
+        event_time = self._pointer_timestamp_ms(timestamp_ms)
+        self._page_gesture = None
+        self._record_gesture = None
+        if not navigation_active:
+            return HudControl.NONE
+        if page == "MAP":
+            for bounds, control in (
+                (IMOLED_disp.ZOOM_IN_CONTROL_BOUNDS, HudControl.ZOOM_IN),
+                (IMOLED_disp.ZOOM_OUT_CONTROL_BOUNDS, HudControl.ZOOM_OUT),
+            ):
+                if self._contains(bounds, position):
+                    return control
+            if self._contains(IMOLED_disp.REC_STATUS_BOUNDS, position):
+                self._record_gesture = _RecordGesture(position, event_time)
+                return HudControl.RECORD
+            if self._contains(IMOLED_disp.RECENTER_CONTROL_BOUNDS, position):
+                return HudControl.RECENTER
+            if self._contains(IMOLED_disp.SETTINGS_CONTROL_BOUNDS, position):
+                return HudControl.SETTINGS
+        self.begin_page_gesture(position, event_time, pan_offset_px, pan_active)
+        return HudControl.NONE
+
+    def begin_page_gesture(
+        self,
+        position: tuple[int, int],
+        timestamp_ms: int,
+        pan_offset_px: tuple[float, float],
+        pan_active: bool,
+    ) -> None:
+        self._page_gesture = _PageGesture(
+            position, position, self._pointer_timestamp_ms(timestamp_ms), pan_offset_px, pan_active
+        )
+
+    def update_hud_pointer(self, position: tuple[int, int], page: str) -> bool:
+        if self._record_gesture is not None:
+            if math.dist(self._record_gesture.start, position) >= POINTER_DRAG_THRESHOLD_PX:
+                self._record_gesture.cancelled = True
+            return True
+        if self._page_gesture is not None:
+            gesture = self._page_gesture
+            gesture.end = position
+            dx = abs(position[0] - gesture.start[0])
+            dy = abs(position[1] - gesture.start[1])
+            gesture.max_dx = max(gesture.max_dx, dx)
+            gesture.max_dy = max(gesture.max_dy, dy)
+            if dy >= 24 and dy > dx * 1.2:
+                gesture.vertical_candidate = True
+            return page == "STATS" or gesture.vertical_candidate
+        return False
+
+    def update_record_control(self, timestamp_ms: int) -> int | None:
+        event_time = self._pointer_timestamp_ms(timestamp_ms)
+        gesture = self._record_gesture
+        if gesture is None:
+            return None
+        elapsed = event_time - gesture.started_at_ms
+        if elapsed < 0:
+            raise ValueError("timestamp_ms must be non-decreasing during a pointer gesture")
+        if not gesture.cancelled and not gesture.triggered and elapsed >= TOP_STOP_LONG_MIN_MS:
+            gesture.triggered = True
+            return TOP_STOP_LONG_MIN_MS
+        return None
+
+    def finish_hud_pointer(self, timestamp_ms: int, page: str) -> HudGestureResult:
+        event_time = self._pointer_timestamp_ms(timestamp_ms)
+        record = self._record_gesture
+        if record is not None:
+            duration = self.update_record_control(event_time)
+            self._record_gesture = None
+            if duration is None and not record.cancelled and not record.triggered:
+                duration = event_time - record.started_at_ms
+            return HudGestureResult(consumed=True, record_duration_ms=duration)
+        gesture = self._page_gesture
+        self._page_gesture = None
+        if gesture is None:
+            return HudGestureResult()
+        elapsed = event_time - gesture.started_at_ms
+        if elapsed < 0:
+            raise ValueError("timestamp_ms must be non-decreasing during a pointer gesture")
+        dx = gesture.end[0] - gesture.start[0]
+        dy = gesture.end[1] - gesture.start[1]
+        if elapsed <= 600 and abs(dy) >= 60 and abs(dy) > abs(dx) * 1.2:
+            if page == "MAP" and dy >= 60:
+                self.reset_pointer_gesture()
+                return HudGestureResult(True, page="STATS", restore_pan=(gesture.pan_offset_px, gesture.pan_active))
+            if page == "STATS" and dy <= -60:
+                self.reset_pointer_gesture()
+                return HudGestureResult(True, page="MAP")
+        if page == "MAP" and gesture.vertical_candidate and self._pointer_gesture is not None:
+            previous = self._pointer_gesture.last_pan_position
+            delta = (gesture.end[0] - previous[0], gesture.end[1] - previous[1])
+            self.reset_pointer_gesture()
+            return HudGestureResult(consumed=True, pan_delta=delta if delta != (0, 0) else None)
+        return HudGestureResult()
+
     def begin_map_drag(
         self,
         position: tuple[int, int],
@@ -384,13 +564,11 @@ class UiControls:
         timestamp_ms: int | None = None,
     ) -> bool:
         event_time = self._pointer_timestamp_ms(timestamp_ms)
-        if (
-            self.active_overlay != OverlayType.NONE
-            or current_state not in MAP_ACTIVE_STATES
-            or not self._contains(MAP_PAN_GESTURE_BOUNDS, position)
-        ):
+        if current_state not in MAP_ACTIVE_STATES or not self._contains(MAP_PAN_GESTURE_BOUNDS, position):
             return False
         is_center_tap = self._contains(MAP_RECENTER_TAP_BOUNDS, position)
+        if not is_center_tap:
+            self._last_center_tap_at_ms = None
         previous_tap = self._last_center_tap_at_ms
         second_tap_candidate = (
             is_center_tap
@@ -434,69 +612,6 @@ class UiControls:
         delta = (position[0] - previous[0], position[1] - previous[1])
         return delta if delta != (0, 0) else None
 
-    def step_zoom(self, delta: int) -> int:
-        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
-            raise ValueError("delta must be -1 or 1")
-        event_type = (
-            UiEventType.OVERLAY_STEP_UP
-            if delta > 0
-            else UiEventType.OVERLAY_STEP_DOWN
-        )
-        event = self._guard_event(
-            event_type,
-            {"target": OverlayType.ZOOM, "step": 1},
-        )
-        if self.active_overlay != OverlayType.ZOOM:
-            return self.zoom_level
-        step = int(event.payload["step"]) * delta
-        return self.set_zoom_level(self.zoom_level + step)
-
-    def set_zoom_from_slider(self, y: int) -> int:
-        return self.set_zoom_level(zoom_level_from_slider_y(y))
-
-    def set_brightness_pct(self, brightness_pct: int) -> int:
-        pct = self._normalize_brightness_pct(brightness_pct)
-        if self.active_overlay != OverlayType.BRIGHTNESS:
-            return self.brightness_pct
-
-        self.brightness_pct = pct
-        self._refresh_overlay_timeout()
-        return self.brightness_pct
-
-    def step_brightness(self, delta: int) -> int:
-        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
-            raise ValueError("delta must be -1 or 1")
-        event_type = (
-            UiEventType.OVERLAY_STEP_UP
-            if delta > 0
-            else UiEventType.OVERLAY_STEP_DOWN
-        )
-        event = self._guard_event(
-            event_type,
-            {"target": OverlayType.BRIGHTNESS, "step": 1},
-        )
-        if self.active_overlay != OverlayType.BRIGHTNESS:
-            return self.brightness_pct
-
-        level_index = BRIGHTNESS_LEVELS_PCT.index(self.brightness_pct)
-        next_index = max(
-            0,
-            min(len(BRIGHTNESS_LEVELS_PCT) - 1, level_index + delta * event.payload["step"]),
-        )
-        return self.set_brightness_pct(BRIGHTNESS_LEVELS_PCT[next_index])
-
-    def set_brightness_from_slider(self, y: int) -> int:
-        return self.set_brightness_pct(brightness_pct_from_slider_y(y))
-
-    def step_active_overlay(self, delta: int) -> int | None:
-        if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
-            raise ValueError("delta must be -1 or 1")
-        if self.active_overlay == OverlayType.BRIGHTNESS:
-            return self.step_brightness(delta)
-        if self.active_overlay == OverlayType.ZOOM:
-            return self.step_zoom(delta)
-        return None
-
     def handle_button_press(
         self,
         button: str,
@@ -511,6 +626,30 @@ class UiControls:
             raise ValueError("button must be 'TOP' or 'BOTTOM'")
         if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms < 0:
             raise ValueError("duration_ms must be a non-negative integer")
+
+        if state_machine.state.value == "MAIN_MENU":
+            event_time = self._pointer_timestamp_ms(timestamp_ms)
+            if button == "BOTTOM" and BOTTOM_SHORT_MIN_MS <= duration_ms <= BOTTOM_SHORT_MAX_MS:
+                cards = tuple(MainMenuCard)
+                card = cards[(cards.index(self.main_menu_selection) + 1) % len(cards)]
+                return self.handle_main_menu_event(
+                    UiEventType.SELECT_MAIN_MENU_CARD, {"card": card}, state_machine, event_time
+                )
+            if button == "TOP" and TOP_SHORT_MIN_MS <= duration_ms <= TOP_SHORT_MAX_MS:
+                handled = self.handle_main_menu_event(
+                    UiEventType.ACTIVATE_MAIN_MENU_CARD, {"card": self.main_menu_selection},
+                    state_machine, event_time,
+                )
+                if handled and self.main_menu_selection == MainMenuCard.BRIGHTNESS:
+                    if state_machine.brightness_pct <= BRIGHTNESS_LEVELS_PCT[0]:
+                        self._menu_brightness_direction = 1
+                    elif state_machine.brightness_pct >= BRIGHTNESS_LEVELS_PCT[-1]:
+                        self._menu_brightness_direction = -1
+                    return self.handle_main_menu_event(
+                        UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS,
+                        {"delta": self._menu_brightness_direction}, state_machine, event_time,
+                    )
+                return handled
 
         event_type: UiEventType | None = None
         if button == "TOP":
@@ -553,32 +692,10 @@ class UiControls:
         if not route.routed or route.command_type is None:
             return False
 
-        if event_type in (UiEventType.BTN_TOP_SHORT, UiEventType.BTN_BOTTOM_SHORT):
-            if self.active_overlay in (OverlayType.BRIGHTNESS, OverlayType.ZOOM):
-                delta = 1 if event_type == UiEventType.BTN_TOP_SHORT else -1
-                self.step_active_overlay(delta)
-                if self.active_overlay == OverlayType.BRIGHTNESS:
-                    if not state_machine.handle_event(
-                        "SET_BRIGHTNESS_PCT",
-                        {"pct": self.brightness_pct},
-                    ):
-                        raise ValueError(
-                            f"Unable to apply brightness setting: {self.brightness_pct}"
-                        )
-                    self.sync_user_brightness_pct(state_machine.user_brightness_pct)
-                return True
-
-        previous_state = state_machine.state
-        previous_nav_substate = state_machine.nav_substate
         command_payload = dict(route.payload or {})
         if point_idx is not None:
             command_payload["point_idx"] = point_idx
         handled = state_machine.handle_event(route.command_type, command_payload)
-        if (
-            state_machine.state != previous_state
-            or state_machine.nav_substate != previous_nav_substate
-        ):
-            self.close_overlay(CloseOverlayReason.STATE_CHANGE)
         return handled
 
     def update_button_state(
@@ -707,58 +824,16 @@ class UiControls:
         return handled
 
     def handle_pointer_down(self, position: tuple[int, int]) -> UiControlAction:
-        self._slider_dragging = False
         self._pointer_gesture = None
-        if (
-            self.active_overlay != OverlayType.NONE
-            or not self._contains(MAP_RECENTER_TAP_BOUNDS, position)
-        ):
+        if not self._contains(MAP_RECENTER_TAP_BOUNDS, position):
             self._last_center_tap_at_ms = None
-        if self._contains(IMOLED_disp.BRIGHTNESS_OVERLAY_OPEN_BOUNDS, position):
-            if self.active_overlay == OverlayType.BRIGHTNESS:
-                self.close_overlay(CloseOverlayReason.USER_TAP)
-                return UiControlAction.HANDLED
-            self.open_brightness_overlay()
-            return UiControlAction.HANDLED
-        if self._contains(IMOLED_disp.ZOOM_OVERLAY_OPEN_BOUNDS, position):
-            if self.active_overlay == OverlayType.ZOOM:
-                self.close_overlay(CloseOverlayReason.USER_TAP)
-                return UiControlAction.HANDLED
-            self.open_zoom_overlay()
-            return UiControlAction.HANDLED
-        if (
-            self.active_overlay == OverlayType.BRIGHTNESS
-            and self._contains(IMOLED_disp.BRIGHTNESS_SLIDER_BOUNDS, position)
-        ):
-            self.set_brightness_from_slider(position[1])
-            self._slider_dragging = True
-            return UiControlAction.SLIDER_DRAG
-        if (
-            self.active_overlay == OverlayType.ZOOM
-            and self._contains(IMOLED_disp.ZOOM_SLIDER_BOUNDS, position)
-        ):
-            self.set_zoom_from_slider(position[1])
-            self._slider_dragging = True
-            return UiControlAction.SLIDER_DRAG
-        if self.active_overlay != OverlayType.NONE:
-            self.close_overlay(CloseOverlayReason.USER_TAP)
-            return UiControlAction.UNHANDLED
         return UiControlAction.UNHANDLED
 
     def handle_pointer_move(self, position: tuple[int, int]) -> bool:
-        if not self._slider_dragging:
-            return False
-        if self.active_overlay == OverlayType.BRIGHTNESS:
-            self.set_brightness_from_slider(position[1])
-            return True
-        if self.active_overlay == OverlayType.ZOOM:
-            self.set_zoom_from_slider(position[1])
-            return True
         return False
 
     def handle_pointer_up(self, timestamp_ms: int | None = None) -> bool:
         event_time = self._pointer_timestamp_ms(timestamp_ms)
-        self._slider_dragging = False
         gesture = self._pointer_gesture
         self._pointer_gesture = None
         if gesture is None:
@@ -798,12 +873,6 @@ class UiControls:
         ):
             raise ValueError("sim_time_sec must be finite and non-decreasing")
         self._sim_time_sec = float(sim_time_sec)
-        if (
-            self.active_overlay != OverlayType.NONE
-            and self._overlay_expires_at_sec is not None
-            and self._sim_time_sec >= self._overlay_expires_at_sec
-        ):
-            self.close_overlay(CloseOverlayReason.TIMEOUT)
 
     @staticmethod
     def _contains(

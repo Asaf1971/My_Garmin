@@ -95,13 +95,14 @@ def main(argv=None) -> None:
     screen = pygame.display.set_mode((renderer.width, renderer.height))
     pygame.display.set_caption(
         "E2E StepScheduler + Render_display "
-        "(M: map, R: record, S/gear: settings, C: recenter, "
-        "top-left: brightness, top-right: zoom, "
+        "(M: map, R: record, S: settings, C: recenter, "
         "hold Up/Down: top/bottom buttons)"
     )
     clock = pygame.time.Clock()
 
     step_num = 0
+    tick_num = 0
+    auto_navigated = False
     running = True
     controller_window = False
     pending_toggle = False
@@ -185,6 +186,7 @@ def main(argv=None) -> None:
 
             pressed_keys = pygame.key.get_pressed()
             held_timestamp_ms = pygame.time.get_ticks()
+            scheduler.update_record_control(held_timestamp_ms)
             scheduler.update_button_state(
                 "TOP",
                 bool(pressed_keys[pygame.K_UP]),
@@ -240,20 +242,14 @@ def main(argv=None) -> None:
                 "value",
                 result.snapshot.map_orientation,
             )
-            overlay = getattr(
-                result.snapshot.active_overlay,
-                "value",
-                result.snapshot.active_overlay,
-            )
             pygame.display.set_caption(
                 f"Step {step_num}/{total_steps} | state={result.system_state.value} | "
                 f"idx={result.route_index} | "
                 f"{ori} | BRT={result.snapshot.brightness_pct}% | "
-                f"Z={result.snapshot.zoom} | UI={overlay} | "
+                f"Z={result.snapshot.zoom} | "
                 f"REC={result.snapshot.rec_state} | M=map R=record "
                 f"| setting={result.snapshot.settings_selection.value} "
-                "| S/gear=settings C=recenter, top-left=brightness, "
-                "top-right=zoom, hold UP/DOWN=buttons"
+                "| S=settings C=recenter, hold UP/DOWN=buttons"
             )
             pygame.display.flip()
     finally:

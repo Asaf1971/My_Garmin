@@ -2,7 +2,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from amoled_Pysim.comm_and_io import CloseOverlayReason, OverlayType
+from amoled_Pysim.comm_and_io import OverlayType
 from amoled_Pysim.run_e2e_demo import _sync_power_window
 from amoled_Pysim.state_machine import (
     NavSubState,
@@ -40,35 +40,15 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertFalse(scheduler.handle_button_press("TOP", 500))
         self.assertFalse(scheduler.handle_button_press("TOP", 999))
 
-    def test_zoom_overlay_short_presses_have_priority_in_recording_and_paused_states(self):
+    def test_short_presses_control_recording_without_overlays(self):
         for substate in (NavSubState.RECORDING, NavSubState.PAUSED):
             with self.subTest(substate=substate):
                 scheduler = make_navigation_scheduler(substate)
-                scheduler.ui_controls.open_zoom_overlay()
-                before_points = list(scheduler.state_machine.recorded_points)
-
                 self.assertTrue(scheduler.handle_button_press("TOP", 100))
-                self.assertEqual(scheduler.ui_controls.zoom_level, 15)
-                self.assertEqual(scheduler.state_machine.nav_substate, substate)
-                self.assertEqual(scheduler.state_machine.recorded_points, before_points)
-
-                self.assertTrue(scheduler.handle_button_press("BOTTOM", 100))
                 self.assertEqual(scheduler.ui_controls.zoom_level, 14)
-                self.assertEqual(scheduler.state_machine.nav_substate, substate)
-                self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.ZOOM)
-
-    def test_brightness_overlay_steps_with_buttons_and_refreshes_inactivity_timer(self):
-        scheduler = make_navigation_scheduler()
-        scheduler.ui_controls.open_brightness_overlay()
-        scheduler.ui_controls.advance_time(2.5)
-
-        self.assertTrue(scheduler.handle_button_press("BOTTOM", 100))
-        self.assertEqual(scheduler.state_machine.user_brightness_pct, 80)
-        self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.BRIGHTNESS)
-        scheduler.ui_controls.advance_time(5.49)
-        self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.BRIGHTNESS)
-        scheduler.ui_controls.advance_time(5.5)
-        self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.NONE)
+                expected = NavSubState.PAUSED if substate == NavSubState.RECORDING else NavSubState.RECORDING
+                self.assertEqual(scheduler.state_machine.nav_substate, expected)
+                self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.NONE)
 
     def test_top_long_stop_stage_and_gap_do_not_power_off(self):
         for hold_ms in (1000, 2999, 3000, 3999):
@@ -211,7 +191,7 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertTrue(scheduler.handle_button_press("BOTTOM", 3999))
         self.assertEqual(scheduler.state_machine.state, SystemState.MAIN_MENU)
 
-    def test_bottom_long_returns_from_settings_to_the_previous_active_screen(self):
+    def test_bottom_long_returns_from_settings_to_main_menu(self):
         machine = NavigationStateMachine()
         machine.transition_to(SystemState.MAIN_MENU)
         machine.transition_to(SystemState.SETTINGS)
@@ -220,22 +200,37 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertEqual(machine.state, SystemState.MAIN_MENU)
 
         machine.transition_to(SystemState.NAV_RECORDING)
+        machine.toggle_record_or_pause()
         machine.transition_to(SystemState.SETTINGS)
         self.assertTrue(scheduler.handle_button_press("BOTTOM", 1500))
+        self.assertEqual(machine.state, SystemState.MAIN_MENU)
+        self.assertEqual(machine.nav_substate, NavSubState.RECORDING)
+        self.assertTrue(scheduler.handle_button_press("BOTTOM", 1500))
         self.assertEqual(machine.state, SystemState.NAV_RECORDING)
+        self.assertEqual(machine.nav_substate, NavSubState.RECORDING)
 
-    def test_state_change_closes_overlay_and_restores_button_routing(self):
+    def test_recording_timer_continues_in_settings_and_menu_and_resets_on_power_off(self):
         scheduler = make_navigation_scheduler(NavSubState.RECORDING)
-        scheduler.ui_controls.open_zoom_overlay()
+        self.assertEqual(scheduler.run_step(dt_sec=2).snapshot.recording_elapsed_sec, 2)
+        self.assertTrue(scheduler.toggle_settings())
+        self.assertEqual(scheduler.run_step(dt_sec=3).snapshot.recording_elapsed_sec, 5)
+        scheduler.update_button_state("BOTTOM", True, 100)
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 1600))
+        self.assertEqual(scheduler.state_machine.state, SystemState.MAIN_MENU)
+        self.assertEqual(scheduler.run_step(dt_sec=1).snapshot.recording_elapsed_sec, 6)
+        self.assertTrue(scheduler.update_button_state("BOTTOM", True, 4100))
+        self.assertEqual(scheduler.state_machine.recording_elapsed_sec, 0)
+
+    def test_state_change_preserves_button_routing(self):
+        scheduler = make_navigation_scheduler(NavSubState.RECORDING)
         self.assertTrue(scheduler.handle_button_press("TOP", 1000))
         self.assertEqual(scheduler.ui_controls.active_overlay, OverlayType.NONE)
         self.assertEqual(scheduler.state_machine.nav_substate, NavSubState.IDLE_NAV)
         self.assertTrue(scheduler.handle_button_press("TOP", 100))
         self.assertEqual(scheduler.state_machine.nav_substate, NavSubState.RECORDING)
 
-    def test_external_system_state_change_closes_overlay_on_scheduler_step(self):
+    def test_external_system_state_change_preserves_snapshot(self):
         scheduler = make_navigation_scheduler()
-        scheduler.ui_controls.open_zoom_overlay()
         self.assertTrue(
             scheduler.state_machine.transition_to(SystemState.SETTINGS)
         )
@@ -319,7 +314,7 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertEqual(pygame_module.display.quit.call_count, 2)
         self.assertEqual(pygame_module.display.init.call_count, 2)
 
-    def test_wake_from_controller_window_boots_directly_into_navigation(self):
+    def test_wake_from_controller_window_boots_into_main_menu(self):
         machine = NavigationStateMachine(boot_duration_sec=1.0)
         machine.transition_to(SystemState.MAIN_MENU)
         machine.transition_to(SystemState.POWER_OFF)
@@ -328,16 +323,7 @@ class ButtonRoutingTests(unittest.TestCase):
         self.assertTrue(scheduler.handle_button_press("BOTTOM", 4000))
         self.assertEqual(machine.state, SystemState.POWER_ON)
         result = scheduler.run_step(dt_sec=1.0)
-        self.assertEqual(result.system_state, SystemState.NAV_RECORDING)
-
-    def test_user_tap_close_resets_overlay_drag_and_timer(self):
-        scheduler = make_navigation_scheduler()
-        controls = scheduler.ui_controls
-        controls.open_zoom_overlay()
-        controls.handle_pointer_down((336, 140))
-        self.assertTrue(controls.close_overlay(CloseOverlayReason.USER_TAP))
-        self.assertEqual(controls.active_overlay, OverlayType.NONE)
-        self.assertFalse(controls.handle_pointer_move((336, 170)))
+        self.assertEqual(result.system_state, SystemState.MAIN_MENU)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ try:
     from .comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        MainMenuCard,
         POWER_OFF_HOLD_MIN_MS as COMM_POWER_OFF_HOLD_MIN_MS,
         POWER_ON_HOLD_MIN_MS as COMM_POWER_ON_HOLD_MIN_MS,
         SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
@@ -16,6 +17,7 @@ except ImportError:
     from comm_and_io import (
         BRIGHTNESS_LEVELS_PCT,
         LOW_POWER_BRIGHTNESS_PCT as COMM_LOW_POWER_BRIGHTNESS_PCT,
+        MainMenuCard,
         POWER_OFF_HOLD_MIN_MS as COMM_POWER_OFF_HOLD_MIN_MS,
         POWER_ON_HOLD_MIN_MS as COMM_POWER_ON_HOLD_MIN_MS,
         SAFE_MODE_BRIGHTNESS_PCT as COMM_SAFE_MODE_BRIGHTNESS_PCT,
@@ -65,6 +67,8 @@ class NavigationStateMachine:
         self.state = SystemState.POWER_ON
         self.prev_state = SystemState.MAIN_MENU
         self.power_level = PowerLevel.NORMAL
+        self.battery_pct = 100.0
+        self.charger_connected = False
         self.nav_substate = NavSubState.IDLE_NAV
         self._nav_substate_before_menu = NavSubState.IDLE_NAV
 
@@ -79,6 +83,7 @@ class NavigationStateMachine:
 
         # סטטוס ותקלות
         self.boot_elapsed_sec = 0.0
+        self.recording_elapsed_sec = 0.0
         self.recorded_points = []
         self.session_counter = 1
         self.error_message = ""
@@ -130,6 +135,9 @@ class NavigationStateMachine:
                 self.pan_offset_px = [0.0, 0.0]
             if target_state == SystemState.MAIN_MENU:
                 self._nav_substate_before_menu = self.nav_substate
+        elif (old_state == SystemState.SETTINGS and target_state == SystemState.MAIN_MENU
+              and self.prev_state == SystemState.NAV_RECORDING):
+            self._nav_substate_before_menu = self.nav_substate
 
     def transition_to(self, target_state: SystemState, reason: str = "") -> bool:
         if target_state == self.state:
@@ -201,7 +209,12 @@ class NavigationStateMachine:
         print(f"[FSM] {old.value} -> {target_state.value}{note}")
         return True
 
+    def advance_recording_time(self, dt_sec: float) -> None:
+        if self.nav_substate == NavSubState.RECORDING:
+            self.recording_elapsed_sec += dt_sec
+
     def update(self, dt_sec: float):
+        self.advance_recording_time(dt_sec)
         if self.state == SystemState.POWER_ON:
             self.boot_elapsed_sec += dt_sec
             if self.boot_elapsed_sec >= self.boot_duration_sec:
@@ -265,11 +278,7 @@ class NavigationStateMachine:
             elif self.state == SystemState.MAIN_MENU:
                 target_state = SystemState.NAV_RECORDING
             elif self.state == SystemState.SETTINGS:
-                target_state = (
-                    SystemState.NAV_RECORDING
-                    if self.prev_state == SystemState.NAV_RECORDING
-                    else SystemState.MAIN_MENU
-                )
+                target_state = SystemState.MAIN_MENU
             else:
                 target_state = SystemState.MAIN_MENU
             return self.transition_to(target_state, "Bottom-button navigation")
@@ -326,6 +335,28 @@ class NavigationStateMachine:
         if event_type == "RECENTER":
             self.recenter_map()
             return True
+        if event_type in ("SELECT_MAIN_MENU_CARD", "ACTIVATE_MAIN_MENU_CARD"):
+            card = payload.get("card")
+            if self.state != SystemState.MAIN_MENU or not isinstance(card, MainMenuCard):
+                return False
+            if event_type == "SELECT_MAIN_MENU_CARD":
+                return True
+            if card == MainMenuCard.NAVIGATION:
+                return self.transition_to(SystemState.NAV_RECORDING, "Menu navigation")
+            if card == MainMenuCard.SETTINGS:
+                return self.transition_to(SystemState.SETTINGS, "Menu settings")
+            return True
+        if event_type == "ADJUST_MAIN_MENU_BRIGHTNESS":
+            if self.state != SystemState.MAIN_MENU:
+                return False
+            delta = payload.get("delta")
+            if isinstance(delta, bool) or not isinstance(delta, int) or delta not in (-1, 1):
+                return False
+            if self.power_level == PowerLevel.LOW_POWER and self._auto_low_power_active:
+                _, current = quantize_brightness_pct(self.brightness_pct)
+                index = max(0, min(len(BRIGHTNESS_LEVELS_PCT) - 1, BRIGHTNESS_LEVELS_PCT.index(current) + delta))
+                return self.set_brightness_pct(BRIGHTNESS_LEVELS_PCT[index])
+            return self.adjust_brightness(delta)
         if event_type == "OPEN_SETTINGS":
             if self.state not in (SystemState.MAIN_MENU, SystemState.NAV_RECORDING):
                 return False
@@ -361,6 +392,7 @@ class NavigationStateMachine:
             return
         if self.nav_substate == NavSubState.IDLE_NAV:
             self.nav_substate = NavSubState.RECORDING
+            self.recording_elapsed_sec = 0.0
             self.recorded_points = []
             if current_point_idx is not None:
                 self.recorded_points.append(current_point_idx)
@@ -380,6 +412,7 @@ class NavigationStateMachine:
             self.session_counter += 1
             self.nav_substate = NavSubState.IDLE_NAV
             self._nav_substate_before_menu = NavSubState.IDLE_NAV
+            self.recording_elapsed_sec = 0.0
             self.recorded_points = []
             for recorder_name in ("gpx_recorder", "_gpx_recorder"):
                 recorder = getattr(self, recorder_name, None)
@@ -467,7 +500,11 @@ class NavigationStateMachine:
     ) -> dict:
         pct = float(battery_pct)
         voltage_v = float(battery_voltage_v)
+        if not math.isfinite(pct) or not math.isfinite(voltage_v):
+            raise ValueError("battery percentage and voltage must be finite")
         has_charger = bool(charger_connected)
+        self.battery_pct = max(0.0, min(100.0, pct))
+        self.charger_connected = has_charger
         prev_brightness = self.brightness_pct
         prev_level = self.power_level
 

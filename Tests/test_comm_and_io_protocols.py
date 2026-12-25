@@ -6,6 +6,7 @@ import sys
 import time
 import unittest
 from dataclasses import FrozenInstanceError, fields
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -64,6 +65,9 @@ def valid_payload(event_type):
             "pan_offset_px": (12.5, -8.0),
             "pan_active": True,
         },
+        comm.UiEventType.SELECT_MAIN_MENU_CARD: {"card": comm.MainMenuCard.NAVIGATION},
+        comm.UiEventType.ACTIVATE_MAIN_MENU_CARD: {"card": comm.MainMenuCard.NAVIGATION},
+        comm.UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS: {"delta": 1},
     }
     return payloads[event_type]
 
@@ -78,7 +82,7 @@ def make_event(event_type, payload=None):
 
 class MessageAndSnapshotProtocolTests(unittest.TestCase):
     def test_all_event_types_have_schema_definitions(self):
-        self.assertEqual(len(comm.UiEventType), 18)
+        self.assertEqual(len(comm.UiEventType), 21)
         self.assertEqual(set(comm.UiEventType), set(comm.UI_EVENT_PAYLOAD_SCHEMAS))
         self.assertIn(comm.UiEventType.TOGGLE_MAP_ORIENTATION, comm.UI_EVENT_PAYLOAD_SCHEMAS)
 
@@ -121,6 +125,7 @@ class MessageAndSnapshotProtocolTests(unittest.TestCase):
 
     def test_render_snapshot_defaults_and_frozen_fields(self):
         snapshot = comm.RenderSnapshot()
+        self.assertIsNone(snapshot.clock_hhmm)
         self.assertEqual(snapshot.state, "IDLE_NAV")
         self.assertEqual(snapshot.gps_status, comm.NavGpsStatus.GPS)
         self.assertEqual(snapshot.map_orientation, comm.MapOrientation.HEAD_UP.value)
@@ -131,8 +136,32 @@ class MessageAndSnapshotProtocolTests(unittest.TestCase):
                 with self.assertRaises((FrozenInstanceError, AttributeError)):
                     setattr(snapshot, item.name, getattr(snapshot, item.name))
 
+    def test_clock_formatting_is_utc_and_wraps_deterministically(self):
+        clock = comm.clock_hhmm_from_timestamp
+        self.assertEqual(clock(datetime(2024, 1, 1, 12, 34, tzinfo=timezone(timedelta(hours=2)))), "10:34")
+        self.assertEqual(clock(datetime(2024, 1, 1, 12, 34)), "12:34")
+        self.assertEqual(clock(86399, elapsed_sec=1), "00:00")
+        self.assertEqual(clock(-60), "23:59")
+        for invalid in (None, True, float("nan"), float("inf"), 10 ** 1000, "12:34"):
+            self.assertIsNone(clock(invalid))
+        self.assertIsNone(clock(0, elapsed_sec=10 ** 1000))
+        self.assertEqual(comm.build_render_snapshot(None, clock_hhmm="12:34").clock_hhmm, "12:34")
+        with self.assertRaises(ValueError):
+            comm.build_render_snapshot(None, clock_hhmm=1234)
+
 
 class GuardAndRouterProtocolTests(unittest.TestCase):
+    def test_main_menu_events_validate_payloads_and_state(self):
+        for event_type in (comm.UiEventType.SELECT_MAIN_MENU_CARD,
+                           comm.UiEventType.ACTIVATE_MAIN_MENU_CARD,
+                           comm.UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS):
+            event = make_event(event_type)
+            self.assertTrue(comm.route_ui_event(event, "MAIN_MENU").routed)
+            self.assertEqual(comm.route_ui_event(event, "NAV_RECORDING").status, comm.RouteStatus.IGNORED)
+        for delta in (-2, 0, 2, True):
+            event = make_event(comm.UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS, {"delta": delta})
+            self.assertEqual(comm.route_ui_event(event, "MAIN_MENU").status, comm.RouteStatus.REJECTED)
+
     def test_every_event_routes_deterministically_with_a_valid_payload(self):
         for event_type in comm.UiEventType:
             with self.subTest(event_type=event_type):
@@ -142,6 +171,12 @@ class GuardAndRouterProtocolTests(unittest.TestCase):
                 elif event_type == comm.UiEventType.SET_MAP_PAN:
                     state = "RECORDING"
                 elif event_type == comm.UiEventType.OPEN_SETTINGS:
+                    state = "MAIN_MENU"
+                elif event_type in (
+                    comm.UiEventType.SELECT_MAIN_MENU_CARD,
+                    comm.UiEventType.ACTIVATE_MAIN_MENU_CARD,
+                    comm.UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS,
+                ):
                     state = "MAIN_MENU"
                 elif event_type in (
                     comm.UiEventType.CLOSE_SETTINGS,

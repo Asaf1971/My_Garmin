@@ -1,6 +1,6 @@
 """Deterministic navigation scheduler skeleton for replaying and rendering a route."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 from typing import Iterable
@@ -12,20 +12,19 @@ try:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
-        CloseOverlayReason,
-        OverlayType,
         RenderSnapshot,
         RouteStatus,
         SettingKey,
         UiEvent,
         UiEventType,
         capture_solution_snapshot,
+        clock_hhmm_from_timestamp,
         load_track_points,
         point_dict_to_gps_sample,
         route_ui_event,
     )
     from .state_machine import NavigationStateMachine, NavSubState, SystemState
-    from .ui_controls import UiControlAction, UiControls
+    from .ui_controls import HudControl, UiControlAction, UiControls
 except ImportError:
     import nav_core
     from Render_display import DisplayFrame, DisplayRenderer
@@ -33,20 +32,19 @@ except ImportError:
         MapOrientation,
         NavSolutionGuard,
         NavTickInput,
-        CloseOverlayReason,
-        OverlayType,
         RenderSnapshot,
         RouteStatus,
         SettingKey,
         UiEvent,
         UiEventType,
         capture_solution_snapshot,
+        clock_hhmm_from_timestamp,
         load_track_points,
         point_dict_to_gps_sample,
         route_ui_event,
     )
     from state_machine import NavigationStateMachine, NavSubState, SystemState
-    from ui_controls import UiControlAction, UiControls
+    from ui_controls import HudControl, UiControlAction, UiControls
 
 
 FALLBACK_ROUTE_POINTS = (
@@ -99,6 +97,8 @@ class StepScheduler:
         )
         self.map_orientation = MapOrientation.HEAD_UP
         self.sim_time_sec = 0.0
+        self._clock_track_index: int | None = None
+        self._clock_anchor_sim_sec = 0.0
         self.ui_controls = UiControls(
             zoom_level,
             brightness_pct=self.state_machine.user_brightness_pct,
@@ -107,8 +107,9 @@ class StepScheduler:
         self.solution_guard = NavSolutionGuard()
         self._fallback_snapshot: RenderSnapshot | None = None
         self.renderer = renderer or DisplayRenderer()
-        self.renderer.set_orientation_toggle_handler(self.toggle_map_orientation)
+        self.renderer.set_orientation_toggle_handler(self.recenter_or_toggle_orientation)
         self.renderer.set_settings_toggle_handler(self.toggle_settings)
+        self.page = "MAP"
         self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
 
     def set_map_orientation(self, orientation: MapOrientation | str) -> MapOrientation:
@@ -123,6 +124,11 @@ class StepScheduler:
         self.map_orientation = self.navigation_engine.toggle_map_orientation()
         self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
         return self.map_orientation
+
+    def recenter_or_toggle_orientation(self) -> bool:
+        if self.state_machine.pan_active:
+            return self.handle_ui_event(UiEventType.MAP_RECENTER)
+        return self.handle_ui_event(UiEventType.TOGGLE_MAP_ORIENTATION)
 
     def _refresh_zoom_anchor_context(self, solution: nav_core.NavSolution) -> None:
         self.ui_controls.set_zoom_anchor_context(
@@ -150,6 +156,9 @@ class StepScheduler:
         )
 
     def handle_display_click(self, position: tuple[int, int]) -> bool:
+        if self.state_machine.state == SystemState.MAIN_MENU:
+            self.handle_ui_pointer_down(position)
+            return self.handle_ui_pointer_up()
         return self.renderer.handle_click(position)
 
     def toggle_settings(self) -> bool:
@@ -175,6 +184,17 @@ class StepScheduler:
         if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int) or timestamp_ms < 0:
             raise ValueError("timestamp_ms must be a non-negative integer")
         timestamp_ms = max(1, timestamp_ms)
+        if event_type in (
+            UiEventType.SELECT_MAIN_MENU_CARD,
+            UiEventType.ACTIVATE_MAIN_MENU_CARD,
+            UiEventType.ADJUST_MAIN_MENU_BRIGHTNESS,
+        ):
+            handled = self.ui_controls.handle_main_menu_event(
+                event_type, event_payload, self.state_machine, timestamp_ms
+            )
+            self._sync_control_state()
+            self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
+            return handled
         if event_type in (
             UiEventType.MAP_RECENTER,
             UiEventType.OPEN_SETTINGS,
@@ -250,19 +270,9 @@ class StepScheduler:
             self.state_machine.state != previous_state
             or self.state_machine.nav_substate != previous_nav_substate
         ):
-            self._close_overlay_on_control_state_change()
+            self._sync_control_state()
         self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
         return True
-
-    def step_active_overlay(self, delta: int) -> int | None:
-        brightness_overlay_open = self.ui_controls.active_overlay == OverlayType.BRIGHTNESS
-        previous_brightness = self.ui_controls.brightness_pct
-        result = self.ui_controls.step_active_overlay(delta)
-        self._commit_ui_brightness(
-            previous_brightness,
-            force=brightness_overlay_open,
-        )
-        return result
 
     def handle_button_press(self, button: str, duration_ms: int) -> bool:
         handled = self.ui_controls.handle_button_press(
@@ -271,7 +281,7 @@ class StepScheduler:
             self.state_machine,
             point_idx=self.route_index if self.route_index >= 0 else None,
         )
-        self._close_overlay_on_control_state_change()
+        self._sync_control_state()
         self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
         return handled
 
@@ -288,17 +298,16 @@ class StepScheduler:
             self.state_machine,
             point_idx=self.route_index if self.route_index >= 0 else None,
         )
-        self._close_overlay_on_control_state_change()
+        self._sync_control_state()
         self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
         return handled
 
-    def _close_overlay_on_control_state_change(self) -> None:
+    def _sync_control_state(self) -> None:
         current_state = (
             self.state_machine.state,
             self.state_machine.nav_substate,
         )
         if current_state != self._last_ui_state:
-            self.ui_controls.close_overlay(CloseOverlayReason.STATE_CHANGE)
             self.ui_controls.reset_pointer_gesture()
             self._last_ui_state = current_state
 
@@ -308,18 +317,28 @@ class StepScheduler:
         timestamp_ms: int | None = None,
     ) -> UiControlAction:
         pointer_time = self._pointer_timestamp_ms(timestamp_ms)
-        overlay_was_open = self.ui_controls.active_overlay != OverlayType.NONE
-        previous_brightness = self.ui_controls.brightness_pct
-        action = self.ui_controls.handle_pointer_down(position)
-        self._commit_ui_brightness(
-            previous_brightness,
-            force=action == UiControlAction.SLIDER_DRAG
-            and self.ui_controls.active_overlay == OverlayType.BRIGHTNESS,
+        if self.state_machine.state == SystemState.MAIN_MENU:
+            self.ui_controls.begin_main_menu_pointer(position)
+            return UiControlAction.HANDLED
+        navigation_active = self.state_machine.state == SystemState.NAV_RECORDING
+        control = self.ui_controls.begin_hud_pointer(
+            position, page=self.page, navigation_active=navigation_active, timestamp_ms=pointer_time,
+            pan_offset_px=tuple(self.state_machine.pan_offset_px),
+            pan_active=self.state_machine.pan_active,
         )
-        if action != UiControlAction.UNHANDLED:
-            return action
-        if overlay_was_open:
-            return action
+        if control in (HudControl.ZOOM_IN, HudControl.ZOOM_OUT):
+            self.ui_controls.adjust_zoom_level(1 if control == HudControl.ZOOM_IN else -1)
+            self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
+            return UiControlAction.HANDLED
+        if control == HudControl.RECENTER:
+            self.recenter_or_toggle_orientation()
+            return UiControlAction.HANDLED
+        if control == HudControl.SETTINGS:
+            return UiControlAction.HANDLED
+        if control == HudControl.RECORD:
+            return UiControlAction.HANDLED
+        if navigation_active and self.page == "STATS":
+            return UiControlAction.MAP_DRAG
 
         if self.state_machine.state == SystemState.SETTINGS:
             adjustment = self.ui_controls.setting_adjustment_at(position)
@@ -349,17 +368,12 @@ class StepScheduler:
                 pointer_time,
             ):
                 return UiControlAction.MAP_DRAG
-        return action
+        return UiControlAction.UNHANDLED
 
     def handle_ui_pointer_move(self, position: tuple[int, int]) -> bool:
-        previous_brightness = self.ui_controls.brightness_pct
-        handled = self.ui_controls.handle_pointer_move(position)
-        self._commit_ui_brightness(
-            previous_brightness,
-            force=handled
-            and self.ui_controls.active_overlay == OverlayType.BRIGHTNESS,
-        )
-        if handled:
+        if self.ui_controls.update_main_menu_pointer(position):
+            return True
+        if self.ui_controls.update_hud_pointer(position, self.page):
             return True
         delta = self.ui_controls.update_map_drag(position)
         if delta is None:
@@ -371,12 +385,37 @@ class StepScheduler:
 
     def handle_ui_pointer_up(self, timestamp_ms: int | None = None) -> bool:
         pointer_time = self._pointer_timestamp_ms(timestamp_ms)
+        menu_result = self.ui_controls.finish_main_menu_pointer(self.state_machine, pointer_time)
+        if menu_result is not None:
+            self._sync_control_state()
+            self._refresh_zoom_anchor_context(self.navigation_engine.last_solution)
+            return menu_result
+        gesture = self.ui_controls.finish_hud_pointer(pointer_time, self.page)
+        if gesture.record_duration_ms is not None:
+            return self.handle_button_press("TOP", gesture.record_duration_ms)
+        if gesture.page is not None:
+            if gesture.restore_pan is not None:
+                pan, pan_active = gesture.restore_pan
+                self.handle_ui_event(UiEventType.SET_MAP_PAN, {"pan_offset_px": pan, "pan_active": pan_active})
+            self.page = gesture.page
+            return True
+        if gesture.pan_delta is not None:
+            return self.handle_ui_event(
+                UiEventType.MAP_PAN_DELTA,
+                {"dx_px": gesture.pan_delta[0], "dy_px": gesture.pan_delta[1]},
+            )
+        if gesture.consumed:
+            return False
         if self.ui_controls.handle_pointer_up(pointer_time):
             return self.handle_ui_event(
                 UiEventType.MAP_RECENTER,
                 timestamp_ms=pointer_time,
             )
         return False
+
+    def update_record_control(self, timestamp_ms: int) -> bool:
+        duration = self.ui_controls.update_record_control(self._pointer_timestamp_ms(timestamp_ms))
+        return duration is not None and self.handle_button_press("TOP", duration)
 
     def _pointer_timestamp_ms(self, timestamp_ms: int | None) -> int:
         if timestamp_ms is None:
@@ -389,32 +428,12 @@ class StepScheduler:
             raise ValueError("timestamp_ms must be a non-negative integer")
         return timestamp_ms
 
-    def _commit_ui_brightness(
-        self,
-        previous_brightness: int,
-        *,
-        force: bool = False,
-    ) -> None:
-        brightness_pct = self.ui_controls.brightness_pct
-        if brightness_pct == previous_brightness and not force:
-            return
-        if not self.state_machine.handle_event(
-            "SET_BRIGHTNESS_PCT",
-            {"pct": brightness_pct},
-        ):
-            raise ValueError(f"Unable to apply brightness setting: {brightness_pct}")
-        self.ui_controls.sync_user_brightness_pct(
-            self.state_machine.user_brightness_pct
-        )
-
     def _advance_system_state(self, dt_sec: float) -> None:
-        if self.state_machine.state == SystemState.POWER_ON:
+        was_booting = self.state_machine.state == SystemState.POWER_ON
+        if was_booting:
             self.state_machine.update(dt_sec)
-            if self.state_machine.state == SystemState.MAIN_MENU:
-                self.state_machine.transition_to(
-                    SystemState.NAV_RECORDING,
-                    "E2E route scheduler startup",
-                )
+        else:
+            self.state_machine.advance_recording_time(dt_sec)
 
     def _next_route_sample(self, sim_time_sec: float):
         if self.route_index < len(self.route_points) - 1:
@@ -464,17 +483,32 @@ class StepScheduler:
             self.set_map_orientation(map_orientation)
 
         self._advance_system_state(dt_sec)
-        self._close_overlay_on_control_state_change()
+        self._sync_control_state()
         self.ui_controls.sync_user_brightness_pct(
             self.state_machine.user_brightness_pct
         )
-        sample = self._next_route_sample(self.sim_time_sec)
+        if self.route_index >= 0 or self.state_machine.state == SystemState.NAV_RECORDING:
+            sample = self._next_route_sample(self.sim_time_sec)
+        else:
+            sample = point_dict_to_gps_sample(
+                self.route_points[0], source="GPX", seq=1, timestamp_sec=self.sim_time_sec
+            )
+        clock_index = max(0, self.route_index)
+        if clock_index != self._clock_track_index:
+            self._clock_track_index = clock_index
+            self._clock_anchor_sim_sec = self.sim_time_sec
+        clock_hhmm = clock_hhmm_from_timestamp(
+            self.route_points[clock_index].get("time"),
+            elapsed_sec=self.sim_time_sec - self._clock_anchor_sim_sec,
+        )
+        if clock_hhmm is None:
+            clock_hhmm = clock_hhmm_from_timestamp(sample.timestamp_sec)
         if cycle_recording:
             self.state_machine.handle_event(
                 "CYCLE_RECORDING",
                 {"point_idx": self.route_index},
             )
-            self._close_overlay_on_control_state_change()
+            self._sync_control_state()
         tick = NavTickInput(
             dt_sec=dt_sec,
             sim_time_sec=self.sim_time_sec,
@@ -495,15 +529,35 @@ class StepScheduler:
             guard=self.solution_guard,
             fallback_snapshot=self._fallback_snapshot,
             state=self.state_machine.state.value,
-            batt_pct=100,
+            batt_pct=self.state_machine.battery_pct,
+            charger_connected=self.state_machine.charger_connected,
+            power_level=self.state_machine.power_level.value,
+            main_menu_selection=self.ui_controls.main_menu_selection,
+            clock_hhmm=clock_hhmm,
             map_orientation=self.map_orientation,
             rec_state=self.state_machine.nav_substate.value,
+            recording_elapsed_sec=self.state_machine.recording_elapsed_sec,
             brightness_pct=self.state_machine.brightness_pct,
             zoom=self.ui_controls.zoom_level,
             active_overlay=self.ui_controls.active_overlay,
             pan_active=self.state_machine.pan_active,
             pan_offset_px=tuple(self.state_machine.pan_offset_px),
             settings_selection=self.ui_controls.settings_selection,
+        )
+        snapshot = replace(
+            snapshot,
+            state=self.state_machine.state.value,
+            rec_state=self.state_machine.nav_substate.value,
+            recording_elapsed_sec=self.state_machine.recording_elapsed_sec,
+            page=self.page,
+            batt_pct=round(self.state_machine.battery_pct),
+            charger_connected=self.state_machine.charger_connected,
+            power_level=self.state_machine.power_level.value,
+            brightness_pct=self.state_machine.brightness_pct,
+            main_menu_selection=self.ui_controls.main_menu_selection,
+            clock_hhmm=clock_hhmm,
+            boot_progress=max(0.0, min(1.0, self.state_machine.boot_elapsed_sec / self.state_machine.boot_duration_sec))
+            if self.state_machine.boot_duration_sec > 0 else 1.0,
         )
         self._fallback_snapshot = snapshot
         frame = self.renderer.render(
