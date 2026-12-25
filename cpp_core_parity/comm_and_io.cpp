@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <map>
@@ -449,6 +450,44 @@ bool parse_snapshot(const std::string& data, UdpIngressResult& output, std::stri
         error = "Invalid snapshot pan or tile list";
         return false;
     }
+    if (const Json* page = field(root, "page")) {
+        if (!text(page, s.page) || !one_of(s.page, {"MAP", "STATS"})) {
+            error = "Invalid snapshot page";
+            return false;
+        }
+    }
+    if (const Json* elapsed = field(root, "recording_elapsed_sec")) {
+        if (!number(elapsed, 0, 1e15, s.recording_elapsed_sec)) {
+            error = "Invalid recording elapsed time";
+            return false;
+        }
+    }
+    if (const Json* power = field(root, "power_level")) {
+        if (!text(power, s.power_level) ||
+            !one_of(s.power_level, {"NORMAL", "LOW_POWER", "SAFE_MODE"})) {
+            error = "Invalid snapshot power level";
+            return false;
+        }
+    }
+    if (const Json* selection = field(root, "main_menu_selection")) {
+        if (!text(selection, s.main_menu_selection) ||
+            !one_of(s.main_menu_selection, {"NAVIGATION", "BATTERY", "BRIGHTNESS", "SETTINGS"})) {
+            error = "Invalid main menu selection";
+            return false;
+        }
+    }
+    const Json* clock = field(root, "clock_hhmm");
+    if (clock && clock->type != Json::Type::Null) {
+        if (!text(clock, s.clock_hhmm)) {
+            error = "Invalid snapshot clock";
+            return false;
+        }
+    } else {
+        const int minutes = static_cast<int>(std::floor(std::fmod(sim_time, 86400.0) / 60.0));
+        char label[6];
+        std::snprintf(label, sizeof(label), "%02d:%02d", minutes / 60, minutes % 60);
+        s.clock_hhmm = label;
+    }
     std::vector<TileKey> keys;
     for (const auto& tile : tiles->array) {
         int z, x, y;
@@ -491,6 +530,7 @@ bool parse_snapshot(const std::string& data, UdpIngressResult& output, std::stri
         }
         render_keys = std::move(osm);
     }
+    std::optional<ScenarioInfo> scenario_info;
     if (const Json* scenario = field(root, "scenario")) {
         uint64_t id, first, change, start, changed, sent;
         std::string scenario_status;
@@ -505,6 +545,9 @@ bool parse_snapshot(const std::string& data, UdpIngressResult& output, std::stri
             error = "Invalid scenario";
             return false;
         }
+        scenario_info = ScenarioInfo{static_cast<uint32_t>(id), scenario_status, first,
+            static_cast<uint32_t>(change), static_cast<uint32_t>(start),
+            static_cast<uint32_t>(changed), static_cast<uint32_t>(sent)};
     }
     output.snapshot = s;
     output.active_tiles = std::move(keys);
@@ -512,6 +555,8 @@ bool parse_snapshot(const std::string& data, UdpIngressResult& output, std::stri
     output.boot_id = static_cast<uint32_t>(boot);
     output.seq = seq;
     output.has_fix = has_fix;
+    output.sim_time_sec = sim_time;
+    output.scenario = std::move(scenario_info);
     return true;
 }
 

@@ -57,6 +57,10 @@ bool NavigationStateMachine::transition_to(SystemState target, const std::string
             allowed = target == SystemState::POWER_ON; break;
     }
     if (!allowed) return false;
+    if (target == SystemState::MAIN_MENU &&
+        (state == SystemState::NAV_RECORDING ||
+         (state == SystemState::SETTINGS && prev_state == SystemState::NAV_RECORDING)))
+        nav_substate_before_menu_ = nav_substate;
     prev_state = state;
     state = target;
     if (target == SystemState::MAIN_MENU || target == SystemState::POWER_OFF) {
@@ -64,7 +68,7 @@ bool NavigationStateMachine::transition_to(SystemState target, const std::string
         pan_offset_px = {{0.0, 0.0}};
     }
     if (target == SystemState::NAV_RECORDING && prev_state == SystemState::MAIN_MENU) {
-        nav_substate = NavSubState::IDLE_NAV;
+        nav_substate = nav_substate_before_menu_;
     }
     if (target == SystemState::FIRMWARE_UPDATE && nav_substate == NavSubState::RECORDING)
         nav_substate = NavSubState::PAUSED;
@@ -74,6 +78,9 @@ bool NavigationStateMachine::transition_to(SystemState target, const std::string
 }
 
 void NavigationStateMachine::update(double dt_sec) {
+    if (state == SystemState::NAV_RECORDING && nav_substate == NavSubState::RECORDING &&
+        std::isfinite(dt_sec) && dt_sec > 0.0)
+        recording_elapsed_sec += dt_sec;
     if (state == SystemState::POWER_ON) {
         boot_elapsed_sec += dt_sec;
         if (boot_elapsed_sec >= boot_duration_sec)
@@ -151,6 +158,7 @@ void NavigationStateMachine::toggle_record_or_pause(int point_idx) {
     if (state != SystemState::NAV_RECORDING) return;
     if (nav_substate == NavSubState::IDLE_NAV) {
         nav_substate = NavSubState::RECORDING;
+        recording_elapsed_sec = 0.0;
         recorded_points.clear();
         if (point_idx >= 0) recorded_points.push_back(point_idx);
     } else if (nav_substate == NavSubState::RECORDING) {
@@ -167,6 +175,8 @@ void NavigationStateMachine::stop_recording() {
     if (nav_substate == NavSubState::RECORDING || nav_substate == NavSubState::PAUSED) {
         ++session_counter;
         nav_substate = NavSubState::IDLE_NAV;
+        nav_substate_before_menu_ = NavSubState::IDLE_NAV;
+        recording_elapsed_sec = 0.0;
         recorded_points.clear();
     }
 }

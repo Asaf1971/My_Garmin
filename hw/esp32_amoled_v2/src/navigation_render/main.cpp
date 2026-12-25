@@ -23,6 +23,8 @@
 #include "../hybrid_amoled/geometry.h"
 #include "../hybrid_amoled/tile_cache.h"
 #include "render_selection.h"
+#include "rtc_clock.h"
+#include "ui_layout.h"
 #include "../osm_single_tile.h"
 #if __has_include("../navigation/imoled_config.h")
 #include "../navigation/imoled_config.h"
@@ -50,12 +52,21 @@ constexpr size_t kExpectedPsramBytes = 8U * 1024U * 1024U;
 constexpr char kTaskLogPath[] = "/navigation_task_log.csv";
 constexpr uint8_t kTouchAddress = 0x15;
 constexpr uint8_t kDisplayAddress = 0x20;
+constexpr uint8_t kRtcAddress = 0x51;
 static_assert(kCacheCap >= kMaxRenderTiles, "tile cache must hold the render set");
 static_assert(core::kZoomMaxLevel - core::kZoomMinLevel == 5,
               "z(0..5) map must match zoom limits");
 
 struct TileBuffer {
     uint16_t* pixels = nullptr;
+};
+
+class FrameCanvas : public Arduino_Canvas {
+public:
+    explicit FrameCanvas(uint16_t* pixels)
+        : Arduino_Canvas(kWidth, kHeight, nullptr) {
+        _framebuffer = pixels;
+    }
 };
 
 struct TaskMetric {
@@ -84,7 +95,8 @@ std::vector<CacheKey> renderTiles;
 std::vector<int> renderSlots;
 uint16_t* framebuffer = nullptr;
 Arduino_DataBus* displayBus = nullptr;
-Arduino_CO5300* display = nullptr;
+Arduino_CO5300* panel = nullptr;
+Arduino_GFX* display = nullptr;
 WiFiUDP gpsUdp;
 bool udpReady = false;
 bool bootFailed = false;
@@ -104,6 +116,17 @@ uint32_t uncoveredPixels = 0;
 uint16_t previousTouchX = 0;
 uint16_t previousTouchY = 0;
 bool havePreviousTouch = false;
+uint16_t touchStartX = 0;
+uint16_t touchStartY = 0;
+bool touchMoved = false;
+bool touchOnControl = false;
+bool touchLongTriggered = false;
+bool touchPanStarted = false;
+uint32_t touchStartedMs = 0;
+std::array<double, 2> touchStartPan{{0.0, 0.0}};
+bool touchStartPanActive = false;
+std::string menuSelection = "NAVIGATION";
+std::string currentPage = "MAP";
 char commandLine[20] = {};
 size_t commandLength = 0;
 TaskMetric taskMetrics[TASK_COUNT];
@@ -133,9 +156,10 @@ bool initializeDisplay() {
     if (Wire.endTransmission(true) != 0) return false;
 
     displayBus = new Arduino_ESP32QSPI(12, 11, 4, 5, 6, 7);
-    display = new Arduino_CO5300(
+    panel = new Arduino_CO5300(
         displayBus, GFX_NOT_DEFINED, 0, false, kWidth, kHeight, 16, 0, 0, 0);
-    if (!displayBus || !display || !display->begin()) return false;
+    if (!displayBus || !panel || !panel->begin()) return false;
+    display = panel;
     displayBus->writeCommand(0x29);
     displayBus->writeCommand(0x51);
     displayBus->write(0xff);
@@ -316,7 +340,165 @@ void renderFrame(const core::RenderSnapshot& snapshot) {
         }
     }
 
-    display->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
+}
+
+rtc_clock::Status readRtcClock(char (&label)[6]) {
+    std::snprintf(label, sizeof(label), "--:--");
+    Wire.beginTransmission(kRtcAddress);
+    Wire.write(0x00);
+    if (Wire.endTransmission(false) != 0) return rtc_clock::Status::IO_ERROR;
+    uint8_t registers[7];
+    if (Wire.requestFrom(kRtcAddress, sizeof(registers), true) != sizeof(registers))
+        return rtc_clock::Status::IO_ERROR;
+    for (uint8_t& value : registers) value = static_cast<uint8_t>(Wire.read());
+    return rtc_clock::decode(registers, label);
+}
+
+void drawClock(const std::string& label) {
+    const auto& b = nav_ui::clock;
+    display->fillRoundRect(b.x0, b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1, 13, 0x08a4);
+    display->drawRoundRect(b.x0, b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1, 13, 0x7d39);
+    display->setTextColor(WHITE);
+    display->setTextSize(2);
+    display->setCursor(274, 15);
+    display->print(label.c_str());
+}
+
+void drawBox(const nav_ui::Bounds& b, uint16_t fill, uint16_t outline) {
+    const int width = b.x1 - b.x0 + 1;
+    const int height = b.y1 - b.y0 + 1;
+    display->fillRoundRect(b.x0, b.y0, width, height, 14, fill);
+    display->drawRoundRect(b.x0, b.y0, width, height, 14, outline);
+}
+
+void drawText(int x, int y, const char* text, int size = 1, uint16_t color = WHITE) {
+    display->setTextColor(color);
+    display->setTextSize(size);
+    display->setCursor(x, y);
+    display->print(text);
+}
+
+void drawPageDots(const std::string& page) {
+    display->fillCircle(350, 20, 5, page == "MAP" ? WHITE : 0x8410);
+    display->fillCircle(350, 33, 5, page == "STATS" ? WHITE : 0x8410);
+}
+
+void drawMenuCard(const nav_ui::Bounds& bounds, const char* name, bool selected) {
+    drawBox(bounds, selected ? 0x2125 : 0x10e4, selected ? 0xfb87 : 0x4a69);
+    const int x = bounds.x0 + 29;
+    const int y = bounds.y0 + 29;
+    if (std::strcmp(name, "NAVIGATION") == 0) {
+        display->drawTriangle(x, y - 15, x - 13, y + 13, x + 13, y + 13, 0xfb87);
+        display->drawLine(x, y - 10, x, y + 9, 0xfb87);
+    } else if (std::strcmp(name, "BATTERY") == 0) {
+        display->drawRoundRect(x - 13, y - 8, 26, 17, 3, 0xfb87);
+        display->fillRect(x + 13, y - 3, 3, 7, 0xfb87);
+        display->fillRect(x - 9, y - 4, 14, 9, 0xfb87);
+    } else if (std::strcmp(name, "BRIGHTNESS") == 0) {
+        display->drawCircle(x, y, 7, 0xfb87);
+        display->drawLine(x - 14, y, x + 14, y, 0xfb87);
+        display->drawLine(x, y - 14, x, y + 14, 0xfb87);
+    } else {
+        display->drawCircle(x, y, 11, 0xfb87);
+        display->drawCircle(x, y, 4, 0xfb87);
+    }
+    drawText(bounds.x0 + 12, bounds.y0 + 54, name, 2);
+}
+
+void drawMenu(const core::RenderSnapshot& snapshot) {
+    display->fillScreen(0x0863);
+    drawText(63, 24, "MAIN MENU", 2);
+    display->drawLine(16, 82, 352, 82, 0x4a69);
+    drawMenuCard(nav_ui::menu_navigation, "NAVIGATION", menuSelection == "NAVIGATION");
+    drawMenuCard(nav_ui::menu_battery, "BATTERY", menuSelection == "BATTERY");
+    drawMenuCard(nav_ui::menu_brightness, "BRIGHTNESS", menuSelection == "BRIGHTNESS");
+    drawMenuCard(nav_ui::menu_settings, "SETTINGS", menuSelection == "SETTINGS");
+    drawText(28, 180, "Map & tracking");
+    const char* recording = snapshot.rec_state == "RECORDING" ? "REC" :
+                            snapshot.rec_state == "PAUSED" ? "PAUSE" : "IDLE";
+    drawText(44, 211, recording, 2);
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%d%%  %s", snapshot.batt_pct,
+                  snapshot.charger_connected ? "CHG" : "BAT");
+    drawText(203, 180, buffer, 2);
+    drawText(203, 212, snapshot.power_level.c_str());
+    std::snprintf(buffer, sizeof(buffer), "%d%%", snapshot.brightness_pct);
+    drawText(72, 350, buffer, 2);
+    drawBox(nav_ui::brightness_down, 0x1967, 0x638d);
+    drawBox(nav_ui::brightness_up, 0x1967, 0x638d);
+    drawText(46, 390, "-", 2);
+    drawText(136, 390, "+", 2);
+    drawText(203, 350, "Device options");
+}
+
+void drawBoot() {
+    display->fillScreen(0x0863);
+    drawText(28, 94, "CYCLING COMPUTER", 2);
+    drawText(28, 121, "STARTING UP...", 2);
+    display->drawRoundRect(24, 178, 321, 173, 14, 0x4a69);
+    drawText(42, 196, "BOOTING SYSTEM", 2);
+    drawText(42, 226, "LOADING MAP TILES", 2);
+    drawText(42, 256, "GPS INITIALIZING", 2);
+    display->drawRoundRect(42, 324, 285, 10, 4, 0x8410);
+    const double progress = state.boot_duration_sec > 0.0
+        ? std::max(0.0, std::min(1.0, state.boot_elapsed_sec / state.boot_duration_sec)) : 1.0;
+    display->fillRect(43, 325, static_cast<int>(282 * progress), 8, 0x8410);
+}
+
+void drawStats(const core::RenderSnapshot& snapshot) {
+    display->fillScreen(BLACK);
+    drawText(63, 20, "ACTIVITY STATS", 2);
+    const unsigned long elapsed = static_cast<unsigned long>(snapshot.recording_elapsed_sec);
+    char buffer[40];
+    std::snprintf(buffer, sizeof(buffer), "%02lu:%02lu:%02lu",
+                  elapsed / 3600, (elapsed / 60) % 60, elapsed % 60);
+    drawText(78, 51, buffer, 2);
+    const nav_ui::Bounds* cards[] = {&nav_ui::menu_navigation, &nav_ui::menu_battery,
+                                    &nav_ui::menu_brightness, &nav_ui::menu_settings};
+    const char* labels[] = {"DISTANCE", "SPEED", "ELEVATION", "ELEV. GAIN"};
+    for (int i = 0; i < 4; ++i) {
+        drawBox(*cards[i], 0x10e4, 0x4a69);
+        drawText(cards[i]->x0 + 10, cards[i]->y0 + 18, labels[i]);
+    }
+    std::snprintf(buffer, sizeof(buffer), "%.1f km", snapshot.distance_km);
+    drawText(28, 160, buffer, 2);
+    std::snprintf(buffer, sizeof(buffer), "%.1f km/h", snapshot.speed_kmh);
+    drawText(203, 160, buffer, 2);
+    drawText(28, 330, "-- m", 2);
+    std::snprintf(buffer, sizeof(buffer), "%+.0f m", snapshot.elev_gain_m);
+    drawText(203, 330, buffer, 2);
+    drawPageDots("STATS");
+}
+
+void drawMapHud(const core::RenderSnapshot& snapshot) {
+    drawPageDots("MAP");
+    drawBox(nav_ui::settings_control, 0x08a4, 0x7d39);
+    drawText(67, 13, "*", 2);
+    drawBox(nav_ui::zoom_in, 0x08a4, 0x7d39);
+    drawBox(nav_ui::zoom_out, 0x08a4, 0x7d39);
+    drawText(334, 172, "+", 2);
+    drawText(334, 218, "-", 2);
+    drawBox(nav_ui::recenter, 0x08a4, 0x7d39);
+    drawText(18, 401, snapshot.pan_active ? "C" :
+             snapshot.map_orientation == "NORTH_UP" ? "N" : "H", 2);
+    drawBox(nav_ui::recording, 0x08a4, 0x7d39);
+    drawText(315, 402, snapshot.rec_state == "RECORDING" ? "REC" :
+             snapshot.rec_state == "PAUSED" ? "PAUSE" : "IDLE", 1);
+}
+
+void renderScreen(const core::RenderSnapshot& snapshot) {
+    if (state.state == core::SystemState::POWER_ON) drawBoot();
+    else if (state.state == core::SystemState::MAIN_MENU) drawMenu(snapshot);
+    else if (state.state == core::SystemState::NAV_RECORDING && currentPage == "STATS")
+        drawStats(snapshot);
+    else if (state.state == core::SystemState::NAV_RECORDING) {
+        renderFrame(snapshot);
+        drawMapHud(snapshot);
+    } else {
+        display->fillScreen(BLACK);
+        drawText(20, 100, snapshot.state.c_str(), 2);
+    }
+    drawClock(snapshot.clock_hhmm);
 }
 
 void beginRun() {
@@ -436,6 +618,14 @@ bool readTouch(uint16_t& x, uint16_t& y, bool& pressed) {
     return true;
 }
 
+void handleTap(int x, int y) {
+    const nav_ui::TapResult result = nav_ui::handleTap(state, menuSelection, currentPage, x, y);
+    if (result == nav_ui::TapResult::SETTINGS_NO_OP)
+        Serial.println("[INPUT] Settings is not yet available");
+    else if (result == nav_ui::TapResult::REJECTED)
+        Serial.println("[INPUT] Touch control rejected");
+}
+
 void pollTouchAndSerial() {
     const uint32_t started = micros();
     if (millis() - lastTouchPollMs >= 20) {
@@ -444,14 +634,64 @@ void pollTouchAndSerial() {
         bool pressed = false;
         if (readTouch(x, y, pressed)) {
             if (!pressed) {
+                if (havePreviousTouch && !touchLongTriggered) {
+                    const int dx = static_cast<int>(previousTouchX) - touchStartX;
+                    const int dy = static_cast<int>(previousTouchY) - touchStartY;
+                    const uint32_t duration = millis() - touchStartedMs;
+                    if (state.state == core::SystemState::MAIN_MENU &&
+                        std::max(std::abs(dx), std::abs(dy)) >= 40) {
+                        const char* cards[] = {"NAVIGATION", "BATTERY", "BRIGHTNESS", "SETTINGS"};
+                        int index = 0;
+                        while (index < 3 && menuSelection != cards[index]) ++index;
+                        int row = index / 2, col = index % 2;
+                        if (std::abs(dx) > std::abs(dy))
+                            col = std::max(0, std::min(1, col + (dx > 0 ? 1 : -1)));
+                        else row = std::max(0, std::min(1, row + (dy > 0 ? 1 : -1)));
+                        menuSelection = cards[row * 2 + col];
+                    } else if (state.state == core::SystemState::NAV_RECORDING &&
+                               !touchOnControl && duration <= 600 && std::abs(dy) >= 60 &&
+                               std::abs(dy) * 5 > std::abs(dx) * 6 &&
+                               ((currentPage == "MAP" && dy > 0) ||
+                                (currentPage == "STATS" && dy < 0))) {
+                        if (currentPage == "MAP") {
+                            state.pan_offset_px = touchStartPan;
+                            state.pan_active = touchStartPanActive;
+                            currentPage = "STATS";
+                        } else currentPage = "MAP";
+                    } else if (!touchMoved) handleTap(touchStartX, touchStartY);
+                }
                 havePreviousTouch = false;
-            } else if (havePreviousTouch) {
+            } else if (!havePreviousTouch) {
+                touchStartX = x;
+                touchStartY = y;
+                touchMoved = false;
+                touchLongTriggered = false;
+                touchPanStarted = false;
+                touchStartedMs = millis();
+                touchStartPan = state.pan_offset_px;
+                touchStartPanActive = state.pan_active;
+                touchOnControl = state.state == core::SystemState::MAIN_MENU
+                    ? nav_ui::menuAction(x, y) != nav_ui::Action::NONE
+                    : nav_ui::navigationAction(x, y) != nav_ui::Action::NONE;
+            } else {
+                if (std::abs(static_cast<int>(x) - touchStartX) > 8 ||
+                    std::abs(static_cast<int>(y) - touchStartY) > 8) touchMoved = true;
+                if (!touchMoved && !touchLongTriggered &&
+                    state.state == core::SystemState::NAV_RECORDING && currentPage == "MAP" &&
+                    nav_ui::recording.contains(touchStartX, touchStartY) &&
+                    millis() - touchStartedMs >= 1000) {
+                    state.stop_recording();
+                    touchLongTriggered = true;
+                }
                 std::vector<double> delta{
-                    static_cast<double>(x) - previousTouchX,
-                    static_cast<double>(y) - previousTouchY};
-                if ((delta[0] != 0.0 || delta[1] != 0.0) &&
-                    !state.handle_event("PAN", &delta))
-                    Serial.println("[TOUCH] Pan ignored outside navigation");
+                    static_cast<double>(x) - (touchPanStarted ? previousTouchX : touchStartX),
+                    static_cast<double>(y) - (touchPanStarted ? previousTouchY : touchStartY)};
+                if (touchMoved && !touchOnControl && currentPage == "MAP" &&
+                    state.state == core::SystemState::NAV_RECORDING &&
+                    (delta[0] != 0.0 || delta[1] != 0.0)) {
+                    if (state.handle_event("PAN", &delta)) touchPanStarted = true;
+                    else Serial.println("[TOUCH] Pan rejected");
+                }
             }
             if (pressed) {
                 previousTouchX = x;
@@ -495,6 +735,10 @@ void pollTouchAndSerial() {
                     else Serial.printf("[INPUT] z(%d) -> zoom %d\n", index, level);
                 } else if (command == "q") {
                     finishRun();
+                } else if (command == "m") {
+                    if (!state.transition_to(core::SystemState::MAIN_MENU))
+                        Serial.println("[INPUT] Main menu transition rejected");
+                    else currentPage = "MAP";
                 } else {
                     Serial.printf("[INPUT] Unknown command: %s\n", command.c_str());
                 }
@@ -528,6 +772,10 @@ core::RenderSnapshot makeSnapshot(const core::NavSolution& solution) {
     snapshot.pan_offset_px = state.pan_offset_px;
     snapshot.brightness_pct = state.brightness_pct;
     snapshot.rec_state = core::nav_substate_name(state.nav_substate);
+    snapshot.power_level = core::power_level_name(state.power_level);
+    snapshot.recording_elapsed_sec = state.recording_elapsed_sec;
+    snapshot.main_menu_selection = menuSelection;
+    snapshot.page = currentPage;
     return snapshot;
 }
 
@@ -540,11 +788,6 @@ void runNavigationTick() {
     const double dt = static_cast<double>(elapsed) / 1000.0;
     simTimeMs += elapsed;
     state.update(dt);
-    if (state.state == core::SystemState::MAIN_MENU &&
-        !state.transition_to(core::SystemState::NAV_RECORDING)) {
-        state.transition_to(core::SystemState::ERROR);
-        Serial.println("[FSM] ERROR entering navigation");
-    }
 
     core::NavTickInput input;
     input.dt_sec = dt;
@@ -559,19 +802,31 @@ void runNavigationTick() {
     const uint32_t navElapsed = micros() - started;
     if (runActive) taskMetrics[NAV_TASK].add(navElapsed);
 
-    const core::RenderSnapshot snapshot = makeSnapshot(solution);
+    core::RenderSnapshot snapshot = makeSnapshot(solution);
+    char clockLabel[6];
+    const rtc_clock::Status clockStatus = readRtcClock(clockLabel);
+    static bool firstClockRead = true;
+    static rtc_clock::Status previousClockStatus = rtc_clock::Status::IO_ERROR;
+    if (firstClockRead || clockStatus != previousClockStatus) {
+        Serial.printf("[RTC] %s\n", rtc_clock::statusText(clockStatus));
+        firstClockRead = false;
+        previousClockStatus = clockStatus;
+    }
+    snapshot.clock_hhmm = clockLabel;
     const uint32_t renderStarted = micros();
-    display->setBrightness(static_cast<uint8_t>(state.brightness_pct * 255 / 100));
-    renderFrame(snapshot);
+    panel->setBrightness(static_cast<uint8_t>(state.brightness_pct * 255 / 100));
+    renderScreen(snapshot);
+    panel->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
     if (runActive) taskMetrics[RENDER_TASK].add(micros() - renderStarted);
-    if (uncoveredPixels)
+    if (state.state == core::SystemState::NAV_RECORDING &&
+        currentPage == "MAP" && uncoveredPixels)
         Serial.printf("[RENDER] uncovered_pixels=%lu\n",
                       static_cast<unsigned long>(uncoveredPixels));
 }
 
 void connectWifi() {
     if (!kWifiSsid[0] || strcmp(kWifiSsid, "YOUR_WIFI_SSID") == 0) {
-        reportBootError("configure Wi-Fi in navigation/imoled_config.h");
+        Serial.println("[WIFI] ERROR configure Wi-Fi in navigation/imoled_config.h; GPS UDP unavailable");
         return;
     }
     WiFi.mode(WIFI_STA);
@@ -614,6 +869,12 @@ void setup() {
         reportBootError("framebuffer allocation failed");
         return;
     }
+    FrameCanvas* canvas = new (std::nothrow) FrameCanvas(framebuffer);
+    if (!canvas || !canvas->begin(GFX_SKIP_OUTPUT_BEGIN)) {
+        reportBootError("frame canvas initialization failed");
+        return;
+    }
+    display = canvas;
     Serial.printf("[PSRAM] total=%u free=%u required=%u cache_tiles=%u\n",
         static_cast<unsigned>(ESP.getPsramSize()),
         static_cast<unsigned>(ESP.getFreePsram()),

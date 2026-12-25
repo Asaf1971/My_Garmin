@@ -106,7 +106,7 @@ void pollCommands() {
     for (int count = 0; count < 32 && Serial.available(); ++count) {
         char command = static_cast<char>(Serial.read());
         if (command == '\r' || command == '\n') continue;
-        if (command != '+' && command != '-' && command != 'o' && command != 't' &&
+        if (command != '+' && command != '-' && command != 'o' && command != 't' && command != 'n' &&
             command != 'r' && command != 'w' && command != 'a' &&
             command != 's' && command != 'd') {
             Serial.printf("[INPUT] Unknown command: %c\n", command);
@@ -124,6 +124,11 @@ void applyCommands() {
     while (!events.empty()) {
         char command = events.front();
         events.pop_front();
+        if (command == 'n') {
+            if (!state.transition_to(core::SystemState::NAV_RECORDING))
+                Serial.println("[INPUT] Navigation activation rejected");
+            continue;
+        }
         if (command == 't') {
             if (scenario_active || scenario_reporting) {
                 Serial.println("[TEST] Scenario already active or finishing");
@@ -257,18 +262,13 @@ void publish(const core::NavSolution& solution, int effective_zoom) {
 void tick() {
     sim_time += kTickMs / 1000.0;
     state.update(kTickMs / 1000.0);
-    if (state.state == core::SystemState::MAIN_MENU &&
-        !state.transition_to(core::SystemState::NAV_RECORDING)) {
-        Serial.println("[FSM] ERROR: cannot enter navigation");
-        state.transition_to(core::SystemState::ERROR);
-    }
     applyCommands();
     core::NavTickInput input;
     input.dt_sec = kTickMs / 1000.0;
     input.sim_time_sec = sim_time;
     bool invalid_sample = false;
     core::GpsSample sample;
-    if (sd_ready && track.next(sim_time, sample)) {
+    if (sd_ready && state.state == core::SystemState::NAV_RECORDING && track.next(sim_time, sample)) {
         if (core::validate_gps_sample(sample) && sample.speed_mps <= 1e7 / 3.6) {
             input.gps_samples.push_back(sample);
             have_fix = true;

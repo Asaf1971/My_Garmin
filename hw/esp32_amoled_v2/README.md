@@ -85,6 +85,7 @@ the GPX-reader demo, avoiding duplicate entry points.
 The required app sources are:
 
 - `src/navigation_render/main.cpp`
+- `src/navigation_render/rtc_clock.h` and `src/navigation_render/ui_layout.h`
 - `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
 - `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
 - `cpp_core_parity/comm_and_io.cpp` and `.h`
@@ -93,9 +94,11 @@ The required app sources are:
 - `src/navigation/imoled_config.h` (private local Wi-Fi/UDP settings)
 - `navigation_render_build.py` and the `navigation_render` PlatformIO target
 
-Create `imoled_config.h` from `src/navigation/imoled_config.example.h` if
-needed, then set the board's Wi-Fi credentials and UDP port. Keep the
-configured header and resulting firmware private. Build and flash from the
+To receive GPS over UDP, create `imoled_config.h` from
+`src/navigation/imoled_config.example.h` if needed, then set the board's
+Wi-Fi credentials and UDP port. Without Wi-Fi configuration the menu still
+starts, but GPS over UDP is unavailable and a serial error is reported. Keep
+the configured header and resulting firmware private. Build and flash from the
 repository root:
 
 ```powershell
@@ -120,9 +123,19 @@ tiles, and holds decoded tiles in its 32-tile PSRAM LRU. SD tiles may be
 256x256 PNG or 131,072-byte little-endian RGB565 BIN files under
 `/map_tiles/z/x/y` or `/tiles/z/x/y`.
 
-Drag a finger on the map to pan. USB serial commands are line-based:
+After boot the firmware stays in the main menu. Tap NAVIGATION to enter the
+map; the brightness card's `-` and `+` change the display level. SETTINGS
+touches are an intentional temporary no-op and do not open a settings screen.
+Drag a finger on the map to pan, swipe down to view stats and up to return to
+the map, or tap the page indicators. Tap the recording control to cycle
+record/pause and hold it for one second to stop recording.
+
+The PCF85063 RTC at I2C address `0x51` supplies the top-bar clock on the boot,
+menu, stats and map screens. An unavailable, stopped or invalid RTC shows
+`--:--` and reports its status over serial; this firmware does not set the
+clock. USB serial commands are line-based:
 `c` recenters, `z(0)` through `z(5)` select zoom 11 through 16, `H` selects
-head-up, and `N` selects north-up. These commands and touch pan are routed
+head-up, `N` selects north-up, and `m` returns to the main menu. These commands and touch pan are routed
 through `NavigationStateMachine`; zoom bounds use `ZOOM_MIN_LEVEL` and
 `ZOOM_MAX_LEVEL`. `q` writes the current run log immediately. Otherwise the
 firmware closes a run after 1.5 seconds without GPS packets. It appends
@@ -133,6 +146,14 @@ The firmware fails startup if display/SD initialization or the minimum PSRAM
 allocation fails. Validate touch coordinate calibration, actual SD tile
 coverage and logging on the physical board; desktop builds cannot prove those
 hardware behaviors.
+
+The on-device controls use the Python baseline's principal bounds, but the
+display uses simplified GFX icons and fonts rather than its antialiased PIL
+sprites. Battery/charger still use snapshot defaults, elevation has no
+hardware source, and the full Python button, overlay and settings interaction
+is not implemented. The hybrid snapshot receiver remains map-only and does
+not use the standalone application's RTC/screen renderer. Physical layout,
+RTC wiring and gesture timing still require board verification.
 
 ### Hybrid desktop-to-AMOLED test
 
@@ -203,8 +224,9 @@ Logs contain location data; keep them private. Use fresh log paths or matching
 log sets for each run.
 
 The `imoled_navigation` environment is a **hardware-unverified integration**.
-It brings up the existing CO5300 display and SD pins, then runs
-`POWER_ON -> MAIN_MENU -> NAV_RECORDING` with `IDLE_NAV` recording state.
+It brings up the existing CO5300 display and SD pins, then remains in
+`MAIN_MENU` after boot. Send `n` over serial to enter `NAV_RECORDING` with
+`IDLE_NAV` recording state.
 The fixed tick is 0.25 seconds; it consumes at most one available GPX point per
 tick, independent of GPX time intervals. GPX timestamps are used for speed calculations. Speed uses
 the core's spherical haversine distance rather than Python's WGS84 geodesic.

@@ -10,6 +10,11 @@ installed, run:
 `UdpIngress` adapts datagrams supplied by the caller; it does not open a
 socket or connect to firmware. `HYBRID_SNAPSHOT` accepts version 1
 `NAV_RENDER_SNAPSHOT` JSON and returns a snapshot and up to five tile keys.
+The optional `page`, `recording_elapsed_sec`, `power_level`,
+`main_menu_selection`, and `clock_hhmm` fields are validated and retained;
+`sim_time_sec` and optional scenario metadata are retained in the ingress
+result. When a packet clock is absent or null, ingress derives its clock from
+simulation time. The standalone hardware renderer instead uses its RTC.
 The keys' z component is the zoom index (`zoom - 11`), and the snapshot
 contains the pan offsets. The wire protocol rejects zooms outside 11-16;
 `NavTickInput` accepts finite fractional zooms, rounds to the nearest integer
@@ -21,6 +26,16 @@ Snapshot packets reject headings outside `[0, 360)`, while `NavSolution`
 validation normalizes finite headings modulo 360. The C++ solution validator
 also rejects duplicate tile keys and more than five keys; Python's current
 `validate_nav_solution` does not enforce those two restrictions.
+
+The C++ snapshot is still not a full implementation of Python's snapshot
+factory: elevation and boot progress are not exported, battery and charger
+are not wired to hardware, and factory validation/fallback rules differ.
+The UI event guard/router, full settings/overlay interactions, and hardware
+Python-style sprite rendering are not implemented. SETTINGS activation is an
+intentional temporary no-op in the standalone touch UI. The hybrid receiver
+remains map-only and its JSONL log records a subset of snapshot fields.
+See [PARITY_MATRIX.md](PARITY_MATRIX.md) for the item-by-item comparison and
+remaining discrepancies against the specified master baseline.
 
 `RAW_GPS_FOR_CORE` accepts NMEA RMC/GGA sentences. The caller supplies the
 sequence number and timestamp; the adapter returns the last valid sentence in

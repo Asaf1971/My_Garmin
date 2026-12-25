@@ -33,11 +33,7 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
     } else {
         set_map_orientation(map_orientation);
     }
-    if (state_machine.state == SystemState::POWER_ON) {
-        state_machine.update(dt_sec);
-        if (state_machine.state == SystemState::MAIN_MENU)
-            state_machine.transition_to(SystemState::NAV_RECORDING);
-    }
+    state_machine.update(dt_sec);
     if (cycle_recording)
         state_machine.handle_event("CYCLE_RECORDING", nullptr,
                                    route_index >= 0 ? route_index : 0);
@@ -94,6 +90,8 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
         state_machine.pan_offset_px,
         SettingKey::BRIGHTNESS
     };
+    result.snapshot.recording_elapsed_sec = state_machine.recording_elapsed_sec;
+    result.snapshot.power_level = power_level_name(state_machine.power_level);
     return result;
 }
 

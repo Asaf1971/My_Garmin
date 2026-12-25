@@ -44,8 +44,11 @@ public:
     int user_brightness_pct = 100;
     double boot_elapsed_sec = 0.0;
     double boot_duration_sec = 1.0;
+    double recording_elapsed_sec = 0.0;
     std::vector<int> recorded_points;
     int session_counter = 1;
+private:
+    NavSubState nav_substate_before_menu_ = NavSubState::IDLE_NAV;
 };
 
 } // namespace core

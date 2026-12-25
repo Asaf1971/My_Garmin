@@ -87,6 +87,11 @@ struct RenderSnapshot {
     bool pan_active = false;
     std::array<double, 2> pan_offset_px{{0.0, 0.0}};
     SettingKey settings_selection = SettingKey::BRIGHTNESS;
+    std::string page = "MAP";
+    double recording_elapsed_sec = 0.0;
+    std::string power_level = "NORMAL";
+    std::string main_menu_selection = "NAVIGATION";
+    std::string clock_hhmm = "--:--";
 };
 
 bool validate_gps_sample(const GpsSample& sample);
@@ -115,6 +120,16 @@ private:
 
 enum class UdpIngressMode { HYBRID_SNAPSHOT, RAW_GPS_FOR_CORE };
 
+struct ScenarioInfo {
+    uint32_t id = 0;
+    std::string status;
+    uint64_t first_seq = 0;
+    uint32_t change = 0;
+    uint32_t start_ms = 0;
+    uint32_t change_ms = 0;
+    uint32_t sent_ms = 0;
+};
+
 struct UdpIngressResult {
     std::optional<RenderSnapshot> snapshot;
     std::vector<TileKey> active_tiles;
@@ -123,6 +138,8 @@ struct UdpIngressResult {
     uint32_t boot_id = 0;
     uint64_t seq = 0;
     bool has_fix = false;
+    double sim_time_sec = 0.0;
+    std::optional<ScenarioInfo> scenario;
 };
 
 // The caller owns the socket and supplies sequence/time for NMEA. The last valid

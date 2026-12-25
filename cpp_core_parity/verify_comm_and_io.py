@@ -42,6 +42,8 @@ HARNESS = r"""
 #include "geometry.h"
 #include "render_selection.h"
 #include "tile_cache.h"
+#include "rtc_clock.h"
+#include "ui_layout.h"
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -58,7 +60,89 @@ int main() {
         std::vector<std::string> p;
         std::string s;
         while (std::getline(input, s, '|')) p.push_back(s);
-        if (p[0] == "T") {
+        if (p[0] == "RTC") {
+            uint8_t r[7]={0,0,0,0,0,0,0};
+            char label[6];
+            bool midnight=rtc_clock::decode(r,label)==rtc_clock::Status::OK && std::string(label)=="00:00";
+            r[5]=0x59; r[6]=0x23;
+            bool evening=rtc_clock::decode(r,label)==rtc_clock::Status::OK && std::string(label)=="23:59";
+            r[0]=0x02; r[6]=0x32;
+            bool noon=rtc_clock::decode(r,label)==rtc_clock::Status::OK && std::string(label)=="12:59";
+            r[5]=0x60;
+            bool invalid=rtc_clock::decode(r,label)==rtc_clock::Status::INVALID_DATA && std::string(label)=="--:--";
+            r[0]=0x20;
+            bool stopped=rtc_clock::decode(r,label)==rtc_clock::Status::STOPPED && std::string(label)=="--:--";
+            r[0]=0; r[4]=0x80;
+            bool oscillator=rtc_clock::decode(r,label)==rtc_clock::Status::OSCILLATOR_STOPPED;
+            std::cout << midnight << '|' << evening << '|' << noon << '|' << invalid << '|'
+                      << stopped << '|' << oscillator;
+        } else if (p[0] == "UI") {
+            using namespace nav_ui;
+            std::cout << (menuAction(16,98)==Action::NAVIGATION)
+                      << '|' << (menuAction(191,98)==Action::BATTERY)
+                      << '|' << (menuAction(28,381)==Action::BRIGHTNESS_DOWN)
+                      << '|' << (menuAction(165,414)==Action::BRIGHTNESS_UP)
+                      << '|' << (menuAction(191,268)==Action::SETTINGS_NO_OP)
+                      << '|' << (menuAction(0,0)==Action::NONE)
+                      << '|' << (navigationAction(345,28)==Action::PAGE_STATS)
+                      << '|' << (navigationAction(54,430)==Action::RECENTER)
+                      << '|' << (navigationAction(358,245)==Action::ZOOM_OUT)
+                      << '|' << (navigationAction(56,6)==Action::SETTINGS_NO_OP);
+        } else if (p[0] == "BOOT") {
+            StepScheduler scheduler;
+            std::vector<RoutePoint> route(1);
+            auto a=scheduler.run_step(1,1,false,false,route);
+            bool menu=scheduler.state_machine.state==SystemState::MAIN_MENU && a.snapshot.state=="MAIN_MENU";
+            bool start=scheduler.state_machine.transition_to(SystemState::NAV_RECORDING);
+            scheduler.state_machine.handle_event("CYCLE_RECORDING");
+            auto b=scheduler.run_step(2,3,false,false,route);
+            bool to_menu=scheduler.state_machine.transition_to(SystemState::MAIN_MENU);
+            scheduler.state_machine.update(10);
+            bool resume=scheduler.state_machine.transition_to(SystemState::NAV_RECORDING) &&
+                scheduler.state_machine.nav_substate==NavSubState::RECORDING &&
+                scheduler.state_machine.recording_elapsed_sec==2;
+            scheduler.state_machine.handle_event("CYCLE_RECORDING");
+            auto c=scheduler.run_step(1,4,false,false,route);
+            std::cout << menu << '|' << start << '|' << (b.snapshot.recording_elapsed_sec==2)
+                      << '|' << (c.snapshot.recording_elapsed_sec==2) << '|' << to_menu << '|' << resume;
+        } else if (p[0] == "FLOW") {
+            using namespace nav_ui;
+            NavigationStateMachine fsm;
+            fsm.update(1);
+            std::string selection="NAVIGATION", page="MAP";
+            bool settings=handleTap(fsm,selection,page,200,300)==TapResult::SETTINGS_NO_OP &&
+                fsm.state==SystemState::MAIN_MENU && selection=="NAVIGATION";
+            bool brightness=handleTap(fsm,selection,page,28,381)==TapResult::HANDLED &&
+                fsm.brightness_pct==80 && selection=="BRIGHTNESS";
+            bool start=handleTap(fsm,selection,page,16,98)==TapResult::HANDLED &&
+                fsm.state==SystemState::NAV_RECORDING;
+            bool map_settings=handleTap(fsm,selection,page,56,6)==TapResult::SETTINGS_NO_OP &&
+                fsm.state==SystemState::NAV_RECORDING && page=="MAP";
+            bool stats=handleTap(fsm,selection,page,345,28)==TapResult::HANDLED && page=="STATS";
+            bool map=handleTap(fsm,selection,page,345,15)==TapResult::HANDLED && page=="MAP";
+            bool recording=handleTap(fsm,selection,page,310,387)==TapResult::HANDLED &&
+                fsm.nav_substate==NavSubState::RECORDING;
+            std::cout << settings << '|' << brightness << '|' << start << '|' << map_settings
+                      << '|' << stats << '|' << map << '|' << recording;
+        } else if (p[0] == "NEW") {
+            UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(p[1],0,0,result,error);
+            std::cout << ok;
+            if (ok) {
+                const auto& a=*result.snapshot;
+                std::cout << '|' << a.page << '|' << a.recording_elapsed_sec << '|' << a.clock_hhmm
+                          << '|' << a.power_level << '|' << a.main_menu_selection << '|'
+                          << result.sim_time_sec << '|' << bool(result.scenario);
+                if (result.scenario) std::cout << '|' << result.scenario->id << '|'
+                                               << result.scenario->status << '|'
+                                               << result.scenario->first_seq << '|'
+                                               << result.scenario->change << '|'
+                                               << result.scenario->start_ms << '|'
+                                               << result.scenario->change_ms << '|'
+                                               << result.scenario->sent_ms;
+            }
+        } else if (p[0] == "T") {
             NavTickInput t, clean;
             t.dt_sec=num(p[1]); t.sim_time_sec=num(p[2]); t.zoom_level=num(p[3]);
             t.pan_offset_px={{num(p[4]),num(p[5])}};
@@ -402,6 +486,10 @@ def run():
                 check("solution tiles", f"K|{size}|{duplicate}",
                       [accepted, 1, 1, 1, 1 - accepted])
             check("scheduler orientation and snapshot", "Q", [1, 1, 1, 1])
+            check("RTC decode and fallback", "RTC", [1, 1, 1, 1, 1, 1])
+            check("menu and HUD touch bounds", "UI", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+            check("boot flow and recording elapsed", "BOOT", [1, 1, 1, 1, 1, 1])
+            check("touch actions and settings no-op", "FLOW", [1, 1, 1, 1, 1, 1, 1])
             check("cache skips pinned LRU", "J", [1, 1, 0])
             check("cache all pinned and LRU promotion", "I", [1, 1, 1, 1])
             check("hardware state-machine controls", "C",
@@ -490,6 +578,27 @@ def run():
                             rec_state="RECORDING", brightness_pct=80, active_overlay="ZOOM",
                             settings_selection="MAP_ORIENTATION", batt_pct=90, charger_connected=False,
                             has_fix=True, power_simulated=True, track_status="PLAYING")
+            check("snapshot optional defaults",
+                  "NEW|" + json.dumps(snapshot, separators=(",", ":")),
+                  [1, "MAP", 0, "00:00", "NORMAL", "NAVIGATION", 42, 0])
+            enriched = dict(snapshot, page="STATS", recording_elapsed_sec=72,
+                            clock_hhmm="12:34", power_level="LOW_POWER",
+                            main_menu_selection="BATTERY",
+                            scenario=dict(id=4, status="running", first_seq=2,
+                                          change=3, start_ms=4, change_ms=5, sent_ms=6))
+            check("snapshot optional fields and scenario",
+                  "NEW|" + json.dumps(enriched, separators=(",", ":")),
+                  [1, "STATS", 72, "12:34", "LOW_POWER", "BATTERY", 42, 1,
+                   4, "running", 2, 3, 4, 5, 6])
+            midnight = dict(snapshot, sim_time_sec=86461, clock_hhmm=None)
+            check("snapshot clock fallback wraps days",
+                  "NEW|" + json.dumps(midnight, separators=(",", ":")),
+                  [1, "MAP", 0, "00:01", "NORMAL", "NAVIGATION", 86461, 0])
+            for name, value in [("page", "OTHER"), ("recording_elapsed_sec", -1),
+                                ("recording_elapsed_sec", True), ("clock_hhmm", 42),
+                                ("power_level", "OTHER"), ("main_menu_selection", "OTHER")]:
+                check("invalid optional snapshot " + name,
+                      "NEW|" + json.dumps(dict(snapshot, **{name: value}), separators=(",", ":")), [0])
             render_snapshot = dict(snapshot, render_tiles=[[14, 9795, 6612], [14, 9796, 6612]])
             check("shared render tiles", "N|" + json.dumps(render_snapshot, separators=(",", ":")),
                   [1, 1, "14,9795,6612", "14,9796,6612"])
