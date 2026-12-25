@@ -355,12 +355,13 @@ rtc_clock::Status readRtcClock(char (&label)[6]) {
 }
 
 void drawClock(const std::string& label) {
-    const auto& b = nav_ui::clock;
-    display->fillRoundRect(b.x0, b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1, 13, 0x08a4);
-    display->drawRoundRect(b.x0, b.y0, b.x1 - b.x0 + 1, b.y1 - b.y0 + 1, 13, 0x7d39);
-    display->setTextColor(WHITE);
-    display->setTextSize(2);
-    display->setCursor(274, 15);
+    // Large bold olive green text on left side
+    display->setTextColor(0x8420);  // olive green
+    display->setTextSize(3);
+    display->setCursor(25, 10);
+    display->print(label.c_str());
+    // Draw offset for bold effect
+    display->setCursor(26, 10);
     display->print(label.c_str());
 }
 
@@ -379,8 +380,8 @@ void drawText(int x, int y, const char* text, int size = 1, uint16_t color = WHI
 }
 
 void drawPageDots(const std::string& page) {
-    display->fillCircle(350, 20, 5, page == "MAP" ? WHITE : 0x8410);
-    display->fillCircle(350, 33, 5, page == "STATS" ? WHITE : 0x8410);
+    display->fillCircle(340, 20, 8, page == "MAP" ? 0x0620 : 0x4229);  // darker green active, dark gray inactive
+    display->fillCircle(340, 44, 8, page == "STATS" ? 0x0620 : 0x4229);
 }
 
 void drawMenuCard(const nav_ui::Bounds& bounds, const char* name, bool selected) {
@@ -470,20 +471,75 @@ void drawStats(const core::RenderSnapshot& snapshot) {
     drawPageDots("STATS");
 }
 
+void drawZoomInIcon(const nav_ui::Bounds& b) {
+    const int cx = (b.x0 + b.x1) / 2;
+    const int cy = (b.y0 + b.y1) / 2;
+    const int r = 32;
+    display->fillCircle(cx, cy, r + 2, 0x7bef);  // gray background
+    display->drawLine(cx - 12, cy, cx + 12, cy, 0xfb87);
+    display->drawLine(cx, cy - 12, cx, cy + 12, 0xfb87);
+    display->drawLine(cx, cy - 12, cx, cy + 12, 0xfb87);
+}
+
+void drawZoomOutIcon(const nav_ui::Bounds& b) {
+    const int cx = (b.x0 + b.x1) / 2;
+    const int cy = (b.y0 + b.y1) / 2;
+    const int r = 32;
+    display->fillCircle(cx, cy, r + 2, 0x7bef);  // gray background
+    display->drawLine(cx - 12, cy, cx + 12, cy, 0xfb87);
+}
+
+void drawRecenterIcon(const nav_ui::Bounds& b, bool panActive, const std::string& orientation) {
+    const int cx = (b.x0 + b.x1) / 2;
+    const int cy = (b.y0 + b.y1) / 2;
+    const int r = 36;
+    display->fillCircle(cx, cy, r + 2, 0x7bef);  // gray background
+    display->drawCircle(cx, cy, 14, 0xe1f7);
+    display->fillCircle(cx, cy, 3, panActive ? 0x7dd4 : 0xe1f7);
+    display->drawLine(cx, cy - 20, cx, cy - 14, 0xe1f7);
+    display->drawLine(cx, cy + 14, cx, cy + 20, 0xe1f7);
+    display->drawLine(cx - 20, cy, cx - 14, cy, 0xe1f7);
+    display->drawLine(cx + 14, cy, cx + 20, cy, 0xe1f7);
+    if (orientation == "NORTH_UP") {
+        display->fillCircle(cx + 24, cy - 24, 2, 0x7dd4);
+    }
+}
+
+void drawRecordIcon(const nav_ui::Bounds& b, const std::string& recState) {
+    const int cx = (b.x0 + b.x1) / 2;
+    const int cy = (b.y0 + b.y1) / 2;
+    const int r = 36;
+    uint16_t color;
+    if (recState == "RECORDING") {
+        color = 0xf800;
+    } else if (recState == "PAUSED") {
+        color = 0xfd80;
+    } else {
+        color = 0x0620;  // darker green for idle
+    }
+    display->fillCircle(cx, cy, r + 2, 0x7bef);  // gray background
+    if (recState == "RECORDING") {
+        display->fillCircle(cx, cy, 10, color);
+    } else if (recState == "PAUSED") {
+        display->fillRect(cx - 11, cy - 11, 5, 22, color);
+        display->fillRect(cx + 6, cy - 11, 5, 22, color);
+    } else {
+        display->fillCircle(cx, cy, 10, color);  // darker green circle for idle
+    }
+}
+
 void drawMapHud(const core::RenderSnapshot& snapshot) {
     drawPageDots("MAP");
-    drawBox(nav_ui::settings_control, 0x08a4, 0x7d39);
-    drawText(67, 13, "*", 2);
-    drawBox(nav_ui::zoom_in, 0x08a4, 0x7d39);
-    drawBox(nav_ui::zoom_out, 0x08a4, 0x7d39);
-    drawText(334, 172, "+", 2);
-    drawText(334, 218, "-", 2);
-    drawBox(nav_ui::recenter, 0x08a4, 0x7d39);
-    drawText(18, 401, snapshot.pan_active ? "C" :
-             snapshot.map_orientation == "NORTH_UP" ? "N" : "H", 2);
-    drawBox(nav_ui::recording, 0x08a4, 0x7d39);
-    drawText(315, 402, snapshot.rec_state == "RECORDING" ? "REC" :
-             snapshot.rec_state == "PAUSED" ? "PAUSE" : "IDLE", 1);
+    
+    // Zoom controls
+    drawZoomInIcon(nav_ui::zoom_in);
+    drawZoomOutIcon(nav_ui::zoom_out);
+    
+    // Recenter compass
+    drawRecenterIcon(nav_ui::recenter, snapshot.pan_active, snapshot.map_orientation);
+    
+    // Recording indicator
+    drawRecordIcon(nav_ui::recording, snapshot.rec_state);
 }
 
 void renderScreen(const core::RenderSnapshot& snapshot) {
@@ -831,8 +887,10 @@ void connectWifi() {
     }
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    Serial.printf("[WIFI] SSID: %s\n", kWifiSsid);
+    Serial.printf("[WIFI] Port: %u\n", kDesktopPort);
     WiFi.begin(kWifiSsid, kWifiPassword);
-    Serial.println("[WIFI] connecting");
+    Serial.println("[WIFI] Connecting...");
 }
 }  // namespace
 
@@ -882,6 +940,11 @@ void setup() {
         static_cast<unsigned>(kCacheCap));
     connectWifi();
     lastNavMs = millis();
+    
+    // Auto-start navigation on power-on
+    delay(2000);  // Wait 2 seconds for initialization
+    state.transition_to(core::SystemState::NAV_RECORDING);
+    Serial.println("[BOOT] Auto-started NAV_RECORDING");
 }
 
 void loop() {
@@ -890,6 +953,15 @@ void loop() {
         return;
     }
     pollTouchAndSerial();
+    static bool wifiConnected = false;
+    if (WiFi.status() == WL_CONNECTED && !wifiConnected) {
+        wifiConnected = true;
+        Serial.printf("[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
+    } else if (WiFi.status() != WL_CONNECTED && wifiConnected) {
+        wifiConnected = false;
+        Serial.println("[WIFI] Disconnected");
+    }
+    
     if (WiFi.status() == WL_CONNECTED && !udpReady) {
         udpReady = gpsUdp.begin(kDesktopPort);
         if (udpReady)

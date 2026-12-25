@@ -15,20 +15,19 @@ struct Bounds {
     }
 };
 
-constexpr Bounds clock{273, 9, 333, 35};
-constexpr Bounds page_map{345, 15, 355, 25};
-constexpr Bounds page_stats{345, 28, 355, 38};
+constexpr Bounds clock{10, 8, 70, 45};
+constexpr Bounds page_map{335, 15, 345, 25};
+constexpr Bounds page_stats{335, 28, 345, 38};
 constexpr Bounds menu_navigation{16, 98, 177, 253};
 constexpr Bounds menu_battery{191, 98, 352, 253};
 constexpr Bounds menu_brightness{16, 268, 177, 423};
 constexpr Bounds menu_settings{191, 268, 352, 423};
 constexpr Bounds brightness_down{28, 381, 75, 414};
 constexpr Bounds brightness_up{118, 381, 165, 414};
-constexpr Bounds recenter{10, 386, 54, 430};
-constexpr Bounds recording{310, 387, 352, 429};
-constexpr Bounds zoom_in{322, 163, 358, 199};
-constexpr Bounds zoom_out{322, 209, 358, 245};
-constexpr Bounds settings_control{56, 6, 88, 34};
+constexpr Bounds recenter{10, 348, 90, 428};
+constexpr Bounds recording{288, 348, 368, 428};
+constexpr Bounds zoom_in{298, 150, 366, 218};
+constexpr Bounds zoom_out{298, 220, 366, 288};
 
 enum class Action {
     NONE, NAVIGATION, BATTERY, BRIGHTNESS, SETTINGS_NO_OP,
@@ -49,7 +48,6 @@ inline Action menuAction(int x, int y) {
 inline Action navigationAction(int x, int y) {
     if (page_map.contains(x, y)) return Action::PAGE_MAP;
     if (page_stats.contains(x, y)) return Action::PAGE_STATS;
-    if (settings_control.contains(x, y)) return Action::SETTINGS_NO_OP;
     if (recenter.contains(x, y)) return Action::RECENTER;
     if (recording.contains(x, y)) return Action::RECORDING;
     if (zoom_in.contains(x, y)) return Action::ZOOM_IN;
