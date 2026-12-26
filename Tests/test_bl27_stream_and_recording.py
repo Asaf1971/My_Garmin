@@ -1,6 +1,7 @@
 """BL-27 integration tests for GPS streams, navigation loss, and GPX recording."""
 
 import math
+import itertools
 import sys
 import tempfile
 import unittest
@@ -45,11 +46,15 @@ def sample_fields(sample):
     )
 
 
+_recording_times = itertools.count(1797770096)
+
+
 def solution_point(solution):
     return {
         "lat": solution.lat,
         "lon": solution.lon,
         "ele": 125.0,
+        "time": next(_recording_times),
     }
 
 

@@ -37,6 +37,10 @@
 #include "../navigation/imoled_config.example.h"
 #endif
 
+#ifndef NAV_RTC_UTC_OFFSET_MINUTES
+#define NAV_RTC_UTC_OFFSET_MINUTES 120
+#endif
+
 HWCDC USBSerial;
 #define Serial USBSerial
 
@@ -109,6 +113,88 @@ Arduino_CO5300* panel = nullptr;
 Arduino_GFX* display = nullptr;
 WiFiUDP gpsUdp;
 bool udpReady = false;
+
+struct WifiDriver {
+    bool startStation(bool keepAp) {
+        if (!kWifiSsid[0] || std::strcmp(kWifiSsid, "YOUR_WIFI_SSID") == 0) {
+            Serial.println("[WIFI] ERROR configure STA credentials in navigation/imoled_config.h");
+            return false;
+        }
+        if (!WiFi.mode(keepAp ? WIFI_AP_STA : WIFI_STA)) {
+            Serial.println("[WIFI] ERROR cannot enable STA");
+            return false;
+        }
+        if (!WiFi.setAutoReconnect(true)) {
+            Serial.println("[WIFI] ERROR cannot enable STA reconnect");
+            return false;
+        }
+        if (WiFi.begin(kWifiSsid, kWifiPassword) == WL_CONNECT_FAILED) {
+            Serial.println("[WIFI] ERROR cannot start STA connection");
+            return false;
+        }
+        Serial.println("[WIFI] Connecting STA");
+        return true;
+    }
+
+    bool stationConnected() const { return WiFi.status() == WL_CONNECTED; }
+
+    void reportStation(bool connected) const {
+        if (connected)
+            Serial.printf("[WIFI] STA connected ip=%s\n", WiFi.localIP().toString().c_str());
+        else
+            Serial.println("[WIFI] STA disconnected");
+    }
+
+    bool startAp(bool keepStation) {
+        const size_t ssidLength = std::strlen(kWifiApSsid);
+        const size_t passwordLength = std::strlen(kWifiApPassword);
+        IPAddress ip;
+        if (ssidLength == 0 || ssidLength > 32 || passwordLength < 8 || passwordLength > 63 ||
+            kWifiApChannel < 1 || kWifiApChannel > 13 ||
+            !ip.fromString(kWifiApIp) || ip[3] == 0 || ip[3] == 255) {
+            Serial.println("[WIFI] ERROR configure AP SSID, WPA2 password, channel and IP");
+            return false;
+        }
+        if (!WiFi.mode(keepStation ? WIFI_AP_STA : WIFI_AP)) {
+            Serial.println("[WIFI] ERROR cannot enable AP mode");
+            return false;
+        }
+        const IPAddress subnet(255, 255, 255, 0);
+        if (!WiFi.softAPConfig(ip, ip, subnet) ||
+            !WiFi.softAP(kWifiApSsid, kWifiApPassword, kWifiApChannel)) {
+            Serial.println("[WIFI] ERROR cannot start AP");
+            WiFi.softAPdisconnect(true);
+            return false;
+        }
+        Serial.printf("[WIFI] AP started ip=%s clients=%u\n",
+                      WiFi.softAPIP().toString().c_str(),
+                      static_cast<unsigned>(WiFi.softAPgetStationNum()));
+        return true;
+    }
+
+    bool apAvailable() const {
+        const auto mode = WiFi.getMode();
+        return (mode == WIFI_AP || mode == WIFI_AP_STA) &&
+            WiFi.softAPIP() != IPAddress(0, 0, 0, 0);
+    }
+
+    void reportApDown() const { Serial.println("[WIFI] AP stopped"); }
+
+    bool startUdp() {
+        udpReady = gpsUdp.begin(kDesktopPort);
+        if (udpReady) Serial.printf("[UDP] GPS listening on port %u\n", kDesktopPort);
+        else Serial.println("[UDP] ERROR failed to bind GPS port");
+        return udpReady;
+    }
+
+    void stopUdp() {
+        gpsUdp.stop();
+        udpReady = false;
+    }
+};
+
+WifiDriver wifiDriver;
+nav_wifi::Network<WifiDriver> wifiNetwork(wifiDriver, kWifiMode, kWifiStaTimeoutMs, 5000);
 bool bootFailed = false;
 bool sdReady = false;
 bool runActive = false;
@@ -155,7 +241,7 @@ nav_recording::GpxWriter gpxWriter([](int descriptor) {
 bool recordingActive = false;
 bool recordingError = false;
 uint32_t nextRecordingNumber = 1;
-char recordingPath[48] = {};
+char recordingPath[56] = {};
 
 PNG* activePng = nullptr;
 TileBuffer* activeTile = nullptr;
@@ -406,6 +492,17 @@ rtc_clock::Status readRtcClock(char (&label)[6]) {
         return rtc_clock::Status::IO_ERROR;
     for (uint8_t& value : registers) value = static_cast<uint8_t>(Wire.read());
     return rtc_clock::decode(registers, label);
+}
+
+rtc_clock::Status readRtcEpoch(double& utcEpoch) {
+    Wire.beginTransmission(kRtcAddress);
+    Wire.write(0x00);
+    if (Wire.endTransmission(false) != 0) return rtc_clock::Status::IO_ERROR;
+    uint8_t registers[11];
+    if (Wire.requestFrom(kRtcAddress, sizeof(registers), true) != sizeof(registers))
+        return rtc_clock::Status::IO_ERROR;
+    for (uint8_t& value : registers) value = static_cast<uint8_t>(Wire.read());
+    return rtc_clock::decodeEpoch(registers, NAV_RTC_UTC_OFFSET_MINUTES, utcEpoch);
 }
 
 void drawClock(const std::string& label) {
@@ -693,17 +790,20 @@ void syncRecording() {
                     failRecording("cannot create recordings directory");
                     return;
                 }
-                char fullPath[64];
+                char fullPath[80];
                 char candidatePath[48];
+                char temporaryPath[56];
                 int descriptor = -1;
                 while (nextRecordingNumber <= 999999) {
                     std::snprintf(candidatePath, sizeof(candidatePath),
                                   "/recordings/track-%06lu.gpx",
                                   static_cast<unsigned long>(nextRecordingNumber++));
-                    std::snprintf(fullPath, sizeof(fullPath), "/sdcard%s", candidatePath);
+                    if (SD_MMC.exists(candidatePath)) continue;
+                    std::snprintf(temporaryPath, sizeof(temporaryPath), "%s.tmp", candidatePath);
+                    std::snprintf(fullPath, sizeof(fullPath), "/sdcard%s", temporaryPath);
                     descriptor = open(fullPath, O_WRONLY | O_CREAT | O_EXCL, 0666);
                     if (descriptor >= 0) {
-                        std::snprintf(recordingPath, sizeof(recordingPath), "%s", candidatePath);
+                        std::snprintf(recordingPath, sizeof(recordingPath), "%s", temporaryPath);
                         break;
                     }
                     if (errno != EEXIST) {
@@ -728,8 +828,12 @@ void syncRecording() {
                     failRecording("cannot write GPX file");
                     return;
                 }
+                if (SD_MMC.exists(candidatePath) || !SD_MMC.rename(recordingPath, candidatePath)) {
+                    failRecording("cannot finalize GPX file");
+                    return;
+                }
                 Serial.printf("[GPX] Saved %s (%u points)\n",
-                    recordingPath, static_cast<unsigned>(recordedTrack.size()));
+                    candidatePath, static_cast<unsigned>(recordedTrack.size()));
                 recordingPath[0] = '\0';
             }
             recordedTrack.clear();
@@ -771,13 +875,23 @@ void acceptGpsPacket() {
     }
     const double timestamp = static_cast<double>(millis()) / 1000.0;
     if (!gpsIngress.parse(std::string(buffer, received), static_cast<int>(gpsSequence + 1),
-                          timestamp, result, error) || !result.gps_sample) {
+                          timestamp, result, error)) {
         ++rejectedGps;
         Serial.printf("[UDP] REJECT GPS: %s\n", error.c_str());
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
     }
+    if (!result.gps_sample) {
+        if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
+        return;
+    }
     ++gpsSequence;
+    if (!result.gps_sample->valid) {
+        pendingGps.clear();
+        Serial.println("[UDP] GPS reports no fix");
+        if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
+        return;
+    }
     beginRun();
     lastGpsMs = millis();
     pendingGps.push_back(*result.gps_sample);
@@ -787,8 +901,22 @@ void acceptGpsPacket() {
             recordingActive = true;
             recordingError = false;
         }
-        const nav_recording::TrackPoint point{result.gps_sample->lat, result.gps_sample->lon};
-        if (!recordedTrack.reservePoint()) {
+        double utcEpoch = 0;
+        const bool hasUtc = result.gps_sample->utc_epoch_sec
+            ? (utcEpoch = *result.gps_sample->utc_epoch_sec, true)
+            : readRtcEpoch(utcEpoch) == rtc_clock::Status::OK;
+        const nav_recording::TrackPoint point{
+            result.gps_sample->lat, result.gps_sample->lon,
+            result.gps_sample->altitude_available ? result.gps_sample->alt_m :
+                std::numeric_limits<double>::quiet_NaN(), utcEpoch};
+        const bool monotonic = recordedTrack.size() == 0 ||
+            std::floor(point.utc_epoch_sec * 1000.0) >
+                std::floor(recordedTrack[recordedTrack.size() - 1].utc_epoch_sec * 1000.0);
+        if (!hasUtc || !std::isfinite(utcEpoch) || utcEpoch < 0 ||
+            utcEpoch >= 4102444800.0 || !monotonic) {
+            recordingError = true;
+            Serial.println("[GPX] ERROR rejecting point: missing or non-monotonic UTC timestamp");
+        } else if (!recordedTrack.reservePoint()) {
             failRecording("insufficient PSRAM for recorded trail");
         } else {
             recordedTrack.appendReserved(point);
@@ -1094,16 +1222,8 @@ void runNavigationTick() {
 }
 
 void connectWifi() {
-    if (!kWifiSsid[0] || strcmp(kWifiSsid, "YOUR_WIFI_SSID") == 0) {
-        Serial.println("[WIFI] ERROR configure Wi-Fi in navigation/imoled_config.h; GPS UDP unavailable");
-        return;
-    }
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    Serial.printf("[WIFI] SSID: %s\n", kWifiSsid);
     Serial.printf("[WIFI] Port: %u\n", kDesktopPort);
-    WiFi.begin(kWifiSsid, kWifiPassword);
-    Serial.println("[WIFI] Connecting...");
+    wifiNetwork.begin(millis());
 }
 }  // namespace
 
@@ -1167,23 +1287,7 @@ void loop() {
         return;
     }
     pollTouchAndSerial();
-    static bool wifiConnected = false;
-    if (WiFi.status() == WL_CONNECTED && !wifiConnected) {
-        wifiConnected = true;
-        Serial.printf("[WIFI] Connected! IP: %s\n", WiFi.localIP().toString().c_str());
-    } else if (WiFi.status() != WL_CONNECTED && wifiConnected) {
-        wifiConnected = false;
-        Serial.println("[WIFI] Disconnected");
-    }
-    
-    if (WiFi.status() == WL_CONNECTED && !udpReady) {
-        udpReady = gpsUdp.begin(kDesktopPort);
-        if (udpReady)
-            Serial.printf("[UDP] GPS listening %s:%u\n",
-                WiFi.localIP().toString().c_str(), kDesktopPort);
-        else
-            Serial.println("[UDP] ERROR failed to bind GPS port");
-    }
+    wifiNetwork.poll(millis());
     if (udpReady) acceptGpsPacket();
 
     const uint32_t now = millis();
@@ -1192,10 +1296,18 @@ void loop() {
         finishRun();
     if (now - lastStatusMs >= 5000) {
         lastStatusMs = now;
-        Serial.printf("[STATUS] wifi=%d state=%s zoom=%d orientation=%s pan=%d "
+        const bool sta = wifiNetwork.stationConnected();
+        const bool ap = wifiNetwork.apStarted();
+        const char* mode = sta ? (ap ? "STA+AP" : "STA") : (ap ? "AP" : "OFF");
+        const String staIp = sta ? WiFi.localIP().toString() : String("-");
+        const String apIp = ap ? WiFi.softAPIP().toString() : String("-");
+        Serial.printf("[STATUS] wifi=%d net=%s sta_ip=%s ap_ip=%s ap_clients=%u udp=%d "
+                      "state=%s zoom=%d orientation=%s pan=%d "
                       "gps_rejected=%lu touch_gap_max_ms=%lu cache_hits=%llu cache_misses=%llu "
                       "evictions=%llu uncovered=%lu\n",
-            WiFi.status() == WL_CONNECTED, core::system_state_name(state.state),
+            sta, mode, staIp.c_str(), apIp.c_str(),
+            ap ? static_cast<unsigned>(WiFi.softAPgetStationNum()) : 0U, udpReady,
+            core::system_state_name(state.state),
             state.zoom_level, core::map_orientation_name(state.map_orientation),
             state.pan_active, static_cast<unsigned long>(rejectedGps),
             static_cast<unsigned long>(maxTouchGapMs),

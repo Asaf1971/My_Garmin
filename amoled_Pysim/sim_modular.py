@@ -281,8 +281,11 @@ def main():
                 str(current_pt.get("time")),
             )
             if sample_key != last_recorded_sample_key:
+                try:
+                    gpx_recorder.record_point(current_pt)
+                except ValueError as exc:
+                    print(f"[GPX] Rejected recording point: {exc}")
                 last_recorded_sample_key = sample_key
-                gpx_recorder.record_point(current_pt)
 
     def switch_gps_source(live: bool):
         nonlocal use_live_gps, active_points, idx, lat0, lon0, smoothed_heading_deg, last_recorded_sample_key

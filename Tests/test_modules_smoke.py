@@ -267,7 +267,7 @@ class ModuleSmokeTests(unittest.TestCase):
                 "lat": 32.7023,
                 "lon": 34.9826,
                 "ele": 133.5,
-                "time": None,
+                "time": "2026-12-20T12:34:56Z",
             })
             self.assertEqual(recorder.points_written, 1)
             recorder.set_paused(True)

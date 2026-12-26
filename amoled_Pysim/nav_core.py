@@ -559,7 +559,7 @@ class NavigationEngine:
                     seg_m = haversine_distance_m(self._lat, self._lon, sample.lat, sample.lon)
                     if math.isfinite(seg_m) and seg_m >= 0.0:
                         self._distance_km += seg_m / 1000.0
-                    if self._last_alt_m is not None and math.isfinite(sample.alt_m):
+                    if self._last_alt_m is not None and sample.altitude_available:
                         d_alt = sample.alt_m - self._last_alt_m
                         if d_alt > 0.0:
                             self._elev_gain_m += d_alt
@@ -570,7 +570,8 @@ class NavigationEngine:
 
                 self._lat = sample.lat
                 self._lon = sample.lon
-                self._last_alt_m = sample.alt_m
+                if sample.altitude_available:
+                    self._last_alt_m = sample.alt_m
                 self._speed_kmh = max(0.0, sample.speed_mps * 3.6)
                 if self._map_orientation == MapOrientation.HEAD_UP:
                     self._heading_deg = damp_heading_deg(

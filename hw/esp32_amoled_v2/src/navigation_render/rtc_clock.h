@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include "utc_time.h"
 
 namespace rtc_clock {
 
@@ -30,6 +31,28 @@ inline Status decode(const uint8_t (&registers)[7], char (&label)[6]) {
     const int hour24 = twelveHour ? hour % 12 + ((registers[6] & 0x20) ? 12 : 0) : hour;
     std::snprintf(label, sizeof(label), "%02d:%02d", hour24, minute);
     return Status::OK;
+}
+
+inline Status decodeEpoch(const uint8_t (&registers)[11], int utcOffsetMinutes,
+                          double& utcEpoch) {
+    uint8_t clock[7];
+    for (int i = 0; i < 7; ++i) clock[i] = registers[i];
+    char label[6];
+    const Status status = decode(clock, label);
+    if (status != Status::OK) return status;
+    if ((registers[7] & 0xc0) || (registers[9] & 0xe0)) return Status::INVALID_DATA;
+    const int day = decodeBcd(registers[7]);
+    const int month = decodeBcd(registers[9]);
+    const int year = decodeBcd(registers[10]);
+    const bool twelveHour = (registers[0] & 0x02) != 0;
+    const int rawHour = decodeBcd(registers[6] & (twelveHour ? 0x1f : 0x3f));
+    const int hour = twelveHour ? rawHour % 12 + ((registers[6] & 0x20) ? 12 : 0) : rawHour;
+    double localEpoch;
+    if (year < 0 || !utc_time::epoch(2000 + year, month, day, hour,
+            decodeBcd(registers[5]), decodeBcd(registers[4]), localEpoch))
+        return Status::INVALID_DATA;
+    utcEpoch = localEpoch - utcOffsetMinutes * 60.0;
+    return utcEpoch >= 0 ? Status::OK : Status::INVALID_DATA;
 }
 
 inline const char* statusText(Status status) {

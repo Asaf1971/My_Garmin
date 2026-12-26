@@ -37,12 +37,20 @@ remains map-only and its JSONL log records a subset of snapshot fields.
 See [PARITY_MATRIX.md](PARITY_MATRIX.md) for the item-by-item comparison and
 remaining discrepancies against the specified master baseline.
 
-`RAW_GPS_FOR_CORE` accepts NMEA RMC/GGA sentences. The caller supplies the
-sequence number and timestamp; the adapter returns the last valid sentence in
-the datagram as a validated GPS sample. Fields absent from that sentence are
-zero, and fixes are not merged across sentences or datagrams. Invalid input
-returns an error and no result. The hybrid snapshot mode is used by the
-desktop UDP sender and the hybrid AMOLED firmware.
+`RAW_GPS_FOR_CORE` merges RMC/GGA fixes with matching UTC times within a
+datagram (not across datagrams). The caller supplies sequence and monotonic
+time; RMC supplies optional UTC epoch, and GGA supplies optional altitude,
+quality, satellites, HDOP and geoid separation. An RMC void or GGA quality
+zero produces an explicit `valid=false`, `has_fix=false` update. GSA, GSV,
+VTG and ZDA are ignored after checksum validation. Missing altitude is marked
+unavailable, not treated as a measured zero. The hybrid snapshot mode is used
+by the desktop UDP sender and the hybrid AMOLED firmware.
+
+The standalone recorder uses GPS UTC or the RTC's fixed local offset, set by
+`NAV_RTC_UTC_OFFSET_MINUTES` (default +120). It does not apply daylight-saving
+rules. Points without a valid, strictly increasing timestamp are rejected and
+reported; RTC-only fixes within the same second can therefore be rejected.
+GPX output is written and synced to a temporary file before it is renamed.
 
 ## Hybrid render tiles and cache
 

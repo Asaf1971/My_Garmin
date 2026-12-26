@@ -5,6 +5,8 @@ from enum import Enum
 from pathlib import Path
 import json
 import math
+import os
+import tempfile
 import time
 from typing import Any, Literal
 import xml.sax.saxutils as saxutils
@@ -492,6 +494,12 @@ class GpsSample:
     speed_mps: float = 0.0
     bearing_deg: float = 0.0
     valid: bool = True
+    fix_quality: int | None = None
+    satellites: int | None = None
+    hdop: float | None = None
+    geoid_sep_m: float | None = None
+    utc_epoch_sec: float | None = None
+    altitude_available: bool = True
 
 
 @dataclass(frozen=True)
@@ -532,6 +540,22 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
     if float(sample.speed_mps) < 0.0:
         return SampleValidationResult(False, reason=f"Negative speed_mps: {sample.speed_mps}")
 
+    for name, value, maximum in (
+        ("fix_quality", sample.fix_quality, 9),
+        ("satellites", sample.satellites, 99),
+    ):
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum):
+            return SampleValidationResult(False, reason=f"Invalid {name}: {value!r}")
+    for name, value in (("hdop", sample.hdop), ("geoid_sep_m", sample.geoid_sep_m),
+                        ("utc_epoch_sec", sample.utc_epoch_sec)):
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or (name != "geoid_sep_m" and value < 0)
+        ):
+            return SampleValidationResult(False, reason=f"Invalid {name}: {value!r}")
+    if not isinstance(sample.altitude_available, bool):
+        return SampleValidationResult(False, reason="Invalid altitude_available")
+
     normalized = GpsSample(
         source=sample.source,
         seq=int(sample.seq),
@@ -542,6 +566,12 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
         speed_mps=float(sample.speed_mps),
         bearing_deg=float(sample.bearing_deg) % 360.0,
         valid=True,
+        fix_quality=sample.fix_quality,
+        satellites=sample.satellites,
+        hdop=sample.hdop,
+        geoid_sep_m=sample.geoid_sep_m,
+        utc_epoch_sec=sample.utc_epoch_sec,
+        altitude_available=sample.altitude_available,
     )
     return SampleValidationResult(True, sample=normalized)
 
@@ -1038,6 +1068,12 @@ def point_dict_to_gps_sample(
         speed_mps=float(speed_raw) if speed_raw is not None else 0.0,
         bearing_deg=float(bearing_raw) if bearing_raw is not None else 0.0,
         valid=bool(valid),
+        fix_quality=pt.get("fix_quality"),
+        satellites=pt.get("satellites"),
+        hdop=pt.get("hdop"),
+        geoid_sep_m=pt.get("geoid_sep_m"),
+        utc_epoch_sec=pt.get("utc_epoch_sec"),
+        altitude_available=bool(pt.get("has_altitude", alt_raw is not None)),
     )
 
 
@@ -1268,6 +1304,8 @@ class GpxRecorder:
         self.creator = creator
         self.file_path: Path | None = None
         self._fp = None
+        self._temp_path: Path | None = None
+        self._last_time: datetime | None = None
         self.active = False
         self.paused = False
         self.points_written = 0
@@ -1275,17 +1313,24 @@ class GpxRecorder:
     def start_new(self) -> Path | None:
         self.close()
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         self.file_path = self.out_dir / f"ride_{stamp}.gpx"
-        self._fp = self.file_path.open("w", encoding="utf-8")
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.out_dir, prefix=".ride_", suffix=".tmp",
+            delete=False,
+        )
+        self._fp = handle
+        self._temp_path = Path(handle.name)
+        self._last_time = None
 
         created_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        safe_creator = saxutils.quoteattr(self.creator)[1:-1]
+        safe_creator = saxutils.quoteattr(self.creator)
 
         self._fp.write('<?xml version="1.0" encoding="UTF-8"?>\n')
         self._fp.write(
-            f'<gpx version="1.1" creator="{safe_creator}" '
+            f'<gpx version="1.1" creator={safe_creator} '
             'xmlns="http://www.topografix.com/GPX/1/1" '
+            'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1" '
             'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" '
             'xsi:schemaLocation="http://www.topografix.com/GPX/1/1 '
             'http://www.topografix.com/GPX/1/1/gpx.xsd">\n'
@@ -1322,37 +1367,75 @@ class GpxRecorder:
         ele = pt.get("ele")
         raw_time = pt.get("time")
 
+        if not math.isfinite(lat) or not -90 <= lat <= 90 or not math.isfinite(lon) or not -180 <= lon <= 180:
+            raise ValueError("Invalid GPX coordinates")
+        if ele is not None and not math.isfinite(float(ele)):
+            raise ValueError("Invalid GPX elevation")
+        if isinstance(raw_time, str):
+            raw_time = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        elif isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool):
+            try:
+                raw_time = datetime.fromtimestamp(raw_time, timezone.utc)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise ValueError("Invalid GPX timestamp") from exc
         if isinstance(raw_time, datetime):
-            dt_utc = (
-                raw_time.astimezone(timezone.utc)
-                if raw_time.tzinfo
-                else raw_time.replace(tzinfo=timezone.utc)
-            )
+            if raw_time.tzinfo is None or raw_time.utcoffset() is None:
+                raise ValueError("GPX timestamp must include a timezone")
+            dt_utc = raw_time.astimezone(timezone.utc)
         else:
-            dt_utc = datetime.now(timezone.utc)
+            raise ValueError("GPX point requires a UTC timestamp")
+        if self._last_time is not None and dt_utc <= self._last_time:
+            raise ValueError("GPX timestamps must be strictly increasing")
 
-        iso_time = dt_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        extensions = []
+        for key, tag in (("temperature", "atemp"), ("heart_rate", "hr"), ("cadence", "cad")):
+            value = pt.get(key)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"Invalid GPX {key}")
+            if key != "temperature" and (int(value) != value or not 0 <= value <= 255):
+                raise ValueError(f"Invalid GPX {key}")
+            extensions.append(f"<gpxtpx:{tag}>{value}</gpxtpx:{tag}>")
+
+        iso_time = dt_utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
         self._fp.write(f'        <trkpt lat="{lat:.7f}" lon="{lon:.7f}">\n')
         if ele is not None:
             self._fp.write(f"          <ele>{float(ele):.1f}</ele>\n")
         self._fp.write(f"          <time>{iso_time}</time>\n")
+        if extensions:
+            self._fp.write("          <extensions><gpxtpx:TrackPointExtension>")
+            self._fp.write("".join(extensions))
+            self._fp.write("</gpxtpx:TrackPointExtension></extensions>\n")
         self._fp.write("        </trkpt>\n")
         self.points_written += 1
+        self._last_time = dt_utc
 
         if self.points_written % 5 == 0:
             self._fp.flush()
 
     def close(self) -> Path | None:
         saved_path = self.file_path
+        if self._fp is None and self._temp_path is not None:
+            raise RuntimeError(f"GPX finalization failed; temporary file retained: {self._temp_path}")
         if self._fp is not None:
             try:
                 self._fp.write("      </trkseg>\n")
                 self._fp.write("    </trk>\n")
                 self._fp.write("</gpx>\n")
                 self._fp.flush()
+                os.fsync(self._fp.fileno())
             finally:
-                self._fp.close()
-                self._fp = None
+                try:
+                    self._fp.close()
+                finally:
+                    self._fp = None
+                    self.active = False
+                    self.paused = False
+            if self._temp_path is None or saved_path is None:
+                raise RuntimeError("GPX recorder has no finalization path")
+            os.replace(self._temp_path, saved_path)
+            self._temp_path = None
             print(f"[GPX] Saved {self.points_written} points to: {saved_path}")
         self.active = False
         self.paused = False

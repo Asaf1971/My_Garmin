@@ -157,7 +157,7 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
             if (has_fix_ever_) {
                 double seg = haversine_distance_m(lat_, lon_, sample.lat, sample.lon);
                 if (std::isfinite(seg) && seg >= 0.0) distance_km_ += seg / 1000.0;
-                if (has_alt_ && std::isfinite(sample.alt_m)) {
+                if (has_alt_ && sample.altitude_available) {
                     double dalt = sample.alt_m - last_alt_m_;
                     if (dalt > 0.0) elev_gain_m_ += dalt;
                 }
@@ -168,8 +168,10 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
             }
             lat_ = sample.lat;
             lon_ = sample.lon;
-            last_alt_m_ = sample.alt_m;
-            has_alt_ = true;
+            if (sample.altitude_available) {
+                last_alt_m_ = sample.alt_m;
+                has_alt_ = true;
+            }
             speed_kmh_ = std::max(0.0, sample.speed_mps * 3.6);
             double bearing = wrap_degrees(sample.bearing_deg);
             if (map_orientation == MapOrientation::HEAD_UP)

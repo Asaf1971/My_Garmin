@@ -5,8 +5,7 @@ Run from the repository root with its Python dependencies and CMake installed:
 
 UdpIngress consumes already-received datagrams; it does not own a socket.
 Snapshot tile z values are zoom indices (zoom - 11). NMEA uses caller-supplied
-sequence/time, selects the last valid RMC/GGA sentence, and defaults fields not
-present in that sentence to zero; it does not merge fixes across datagrams.
+sequence/monotonic time and merges RMC/GGA fixes within each datagram.
 Tick zooms round ties to even and clamp to 11..16. Snapshot headings must be
 below 360, while NavSolution headings are normalized modulo 360. C++ solution
 validation additionally rejects duplicate or more than five tiles; Python's
@@ -47,6 +46,7 @@ HARNESS = r"""
 #include "ui_layout.h"
 #include "button_controls.h"
 #include "recording_track.h"
+#include "wifi_network.h"
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -58,6 +58,19 @@ double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
 void* noMemory(void*, size_t) { return nullptr; }
 bool syncOk(int) { return true; }
 bool syncFailure(int) { return false; }
+struct FakeWifi {
+    bool station_ok=true, station=false, ap_ok=true, ap_up=false, udp_ok=true;
+    bool concurrent=false, kept_ap=false;
+    int station_calls=0, ap_calls=0, udp_calls=0, stops=0, ap_down=0;
+    bool startStation(bool keep) { ++station_calls; kept_ap=keep; return station_ok; }
+    bool stationConnected() const { return station; }
+    void reportStation(bool) {}
+    bool startAp(bool keep) { ++ap_calls; concurrent=keep; ap_up=ap_ok; return ap_ok; }
+    bool apAvailable() const { return ap_up; }
+    void reportApDown() { ++ap_down; }
+    bool startUdp() { ++udp_calls; return udp_ok; }
+    void stopUdp() { ++stops; }
+};
 int duplicateFile(std::FILE* file) {
     if (!file) return -1;
 #ifdef _WIN32
@@ -74,7 +87,79 @@ int main() {
         std::vector<std::string> p;
         std::string s;
         while (std::getline(input, s, '|')) p.push_back(s);
-        if (p[0] == "ZOOM_ANCHOR") {
+        if (p[0] == "WIFI_LIFECYCLE") {
+            using nav_wifi::Mode;
+            FakeWifi sta;
+            nav_wifi::Network<FakeWifi> station(sta,Mode::STA_ONLY,1000,500);
+            station.begin(0);
+            station.poll(2000);
+            bool sta_only=sta.station_calls==1 && sta.ap_calls==0 && sta.udp_calls==0;
+            sta.station=true; station.poll(2001);
+            bool sta_connected=station.stationConnected() && sta.udp_calls==1;
+            sta.station=false; station.poll(2002);
+            bool sta_disconnected=!station.stationConnected() && sta.stops==2;
+            sta.station=true; station.poll(2003);
+            bool sta_rebound=sta.udp_calls==2;
+
+            FakeWifi ap;
+            nav_wifi::Network<FakeWifi> access(ap,Mode::AP_ONLY,1000,500);
+            access.begin(0);
+            bool ap_only=ap.station_calls==0 && ap.ap_calls==1 && !ap.concurrent &&
+                access.apStarted() && ap.udp_calls==1;
+            ap.ap_up=false; ap.ap_ok=false; access.poll(1);
+            bool ap_failed=!access.apStarted() && ap.ap_down==1 && ap.ap_calls==2;
+            access.poll(500);
+            bool ap_wait=ap.ap_calls==2;
+            ap.ap_ok=true; access.poll(501);
+            bool ap_recovered=access.apStarted() && ap.ap_calls==3 && ap.udp_calls==2;
+
+            FakeWifi fallback;
+            nav_wifi::Network<FakeWifi> both(fallback,Mode::STA_WITH_AP_FALLBACK,1000,500);
+            const uint32_t start=UINT32_MAX-499;
+            both.begin(start);
+            both.poll(start+999);
+            bool fallback_wait=fallback.ap_calls==0;
+            both.poll(start+1000);
+            bool fallback_started=both.apStarted() && fallback.concurrent && fallback.udp_calls==1;
+            fallback.station=true; both.poll(start+1001);
+            bool both_online=both.apStarted() && both.stationConnected() && fallback.udp_calls==2;
+            fallback.ap_up=false; both.poll(start+1002);
+            bool ap_restarts_with_sta=both.apStarted() && fallback.ap_calls==2 && fallback.udp_calls==3;
+
+            FakeWifi failure;
+            failure.station_ok=false; failure.udp_ok=false;
+            nav_wifi::Network<FakeWifi> retry(failure,Mode::STA_WITH_AP_FALLBACK,1000,500);
+            retry.begin(0);
+            bool immediate_ap=retry.apStarted() && failure.udp_calls==1;
+            retry.poll(499);
+            bool udp_wait=failure.udp_calls==1 && failure.station_calls==1;
+            failure.station_ok=true; failure.udp_ok=true; retry.poll(500);
+            bool retried=failure.kept_ap && failure.station_calls==2 && failure.udp_calls==2;
+
+            FakeWifi recovered;
+            nav_wifi::Network<FakeWifi> reconnect(recovered,Mode::STA_WITH_AP_FALLBACK,1000,500);
+            reconnect.begin(0);
+            recovered.station=true; reconnect.poll(500);
+            recovered.station=false; reconnect.poll(1000);
+            reconnect.poll(1999);
+            bool disconnect_wait=recovered.ap_calls==0;
+            reconnect.poll(2000);
+            bool disconnect_fallback=reconnect.apStarted() && recovered.ap_calls==1;
+
+            FakeWifi delayed;
+            delayed.station_ok=false;
+            nav_wifi::Network<FakeWifi> late(delayed,Mode::STA_WITH_AP_FALLBACK,1000,500);
+            late.begin(0);
+            delayed.station=true; late.poll(500);
+            bool late_connect=late.stationConnected() && late.apStarted() && delayed.station_calls==1;
+
+            std::cout << sta_only << '|' << sta_connected << '|' << sta_disconnected << '|'
+                      << sta_rebound << '|' << ap_only << '|' << ap_failed << '|' << ap_wait << '|'
+                      << ap_recovered << '|' << fallback_wait << '|' << fallback_started << '|'
+                      << both_online << '|' << ap_restarts_with_sta << '|' << immediate_ap << '|'
+                      << udp_wait << '|' << retried << '|' << disconnect_wait << '|'
+                      << disconnect_fallback << '|' << late_connect;
+        } else if (p[0] == "ZOOM_ANCHOR") {
             NavigationStateMachine fsm;
             fsm.update(1);
             fsm.transition_to(SystemState::NAV_RECORDING);
@@ -167,11 +252,62 @@ int main() {
                       << '|' << (navigationAction(54,430)==Action::RECENTER)
                       << '|' << (navigationAction(358,245)==Action::ZOOM_OUT)
                       << '|' << (navigationAction(56,6)==Action::SETTINGS_NO_OP);
+        } else if (p[0] == "RTC_EPOCH") {
+            uint8_t r[11]={0,0,0,0,0x56,0x34,0x12,0x20,0,0x12,0x26};
+            double epoch=0;
+            bool ok=rtc_clock::decodeEpoch(r,120,epoch)==rtc_clock::Status::OK;
+            r[7]=0x32;
+            bool bad=rtc_clock::decodeEpoch(r,120,epoch)==rtc_clock::Status::INVALID_DATA;
+            std::cout << ok << '|' << epoch << '|' << bad;
+        } else if (p[0] == "NMEA_EXT") {
+            std::string packet;
+            for (size_t i=1; i<p.size(); ++i) packet += p[i] + "\r\n";
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(packet,7,42,result,error);
+            std::cout << ok << '|' << bool(result.gps_sample);
+            if (result.gps_sample) {
+                const auto& g=*result.gps_sample;
+                std::cout << '|' << g.valid << '|' << g.lat << '|' << g.lon
+                          << '|' << g.alt_m << '|' << g.altitude_available
+                          << '|' << g.fix_quality.value_or(-1) << '|' << g.satellites.value_or(-1)
+                          << '|' << g.hdop.value_or(-1) << '|' << g.geoid_sep_m.value_or(-999)
+                          << '|' << g.utc_epoch_sec.value_or(-1) << '|' << result.has_fix;
+            }
+        } else if (p[0] == "NMEA_GAIN") {
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            NavigationEngine engine;
+            NavTickInput tick;
+            bool ok=true;
+            for (size_t i=1; i<p.size(); ++i) {
+                if (!ingress.parse(p[i],static_cast<int>(i),static_cast<double>(i),result,error) ||
+                    !result.gps_sample || !result.gps_sample->valid) {
+                    ok=false;
+                    break;
+                }
+                tick.gps_samples={*result.gps_sample};
+                engine.step(tick);
+            }
+            std::cout << ok << '|' << engine.last_solution.elev_gain_m;
+        } else if (p[0] == "GPX_GUARD") {
+            std::FILE* file=std::tmpfile();
+            nav_recording::GpxWriter writer(syncOk);
+            bool begin=file && writer.begin(duplicateFile(file));
+            bool first=writer.append({32,35,100,1797770096.25});
+            bool duplicate=!writer.append({32,35,101,1797770096.25});
+            bool backwards=!writer.append({32,35,101,1797770095});
+            bool invalid=!writer.append({NAN,35,101,1797770097});
+            bool next=writer.append({32,35,101,1797770096.75});
+            bool finished=writer.finish();
+            if (file) std::fclose(file);
+            std::cout << begin << '|' << first << '|' << duplicate << '|' << backwards
+                      << '|' << invalid << '|' << next << '|' << finished;
         } else if (p[0] == "GPX_HEX") {
             std::FILE* file=std::tmpfile();
             nav_recording::GpxWriter writer(syncOk);
-            if (!file || !writer.begin(duplicateFile(file)) || !writer.append({32.75,35.24}) ||
-                !writer.append({-32.5,-35.5}) || !writer.finish() ||
+            if (!file || !writer.begin(duplicateFile(file)) || !writer.append({32.75,35.24,100,1797770096}) ||
+                !writer.append({-32.5,-35.5,102,1797770096.5}) || !writer.finish() ||
                 std::fseek(file,0,SEEK_SET)!=0) {
                 std::cout << "ERROR";
             } else {
@@ -223,16 +359,16 @@ int main() {
             bool outside=!clipLine(a,b);
             std::FILE* file=std::tmpfile();
             GpxWriter writer(syncOk);
-            bool gpx=file && writer.begin(duplicateFile(file)) && writer.append({32.75,35.24}) &&
-                writer.append({-32.5,-35.5}) && writer.finish();
+            bool gpx=file && writer.begin(duplicateFile(file)) && writer.append({32.75,35.24,100,1797770096}) &&
+                writer.append({-32.5,-35.5,102,1797770096.5}) && writer.finish();
             std::string xml;
             if (gpx && std::fseek(file,0,SEEK_SET)==0) {
                 char buffer[512];
                 size_t n;
                 while ((n=std::fread(buffer,1,sizeof(buffer),file))!=0) xml.append(buffer,n);
             }
-            bool contents=xml.find("<trkpt lat=\"32.7500000\" lon=\"35.2400000\"></trkpt>")!=std::string::npos &&
-                xml.find("<trkpt lat=\"-32.5000000\" lon=\"-35.5000000\"></trkpt>")!=std::string::npos &&
+            bool contents=xml.find("<trkpt lat=\"32.7500000\" lon=\"35.2400000\"><ele>100.0</ele>")!=std::string::npos &&
+                xml.find("<trkpt lat=\"-32.5000000\" lon=\"-35.5000000\"><ele>102.0</ele>")!=std::string::npos &&
                 xml.find("</trkseg></trk>")!=std::string::npos &&
                 xml.find("</gpx>")!=std::string::npos;
             bool closed=writer.close();
@@ -240,7 +376,7 @@ int main() {
             std::FILE* bad=std::tmpfile();
             GpxWriter broken(syncFailure);
             bool failure=bad && broken.begin(duplicateFile(bad)) &&
-                broken.append({32.75,35.24}) && !broken.finish();
+                broken.append({32.75,35.24,100,1797770096}) && !broken.finish();
             broken.close();
             if (bad) std::fclose(bad);
             std::cout << storage << '|' << cleared << '|' << allocation << '|' << projection
@@ -900,7 +1036,8 @@ def run():
                     failures += 1
                     print(f"FAIL {label}: Python={expected}, C++={actual}")
             check("invalid NMEA checksum", "U|R|" + nmea[:-2] + "00", [0])
-            check("invalid NMEA fix", "U|R|$GPRMC,123519,V,4807.038,N,01131.000,E,1,1", [0])
+            check("invalid NMEA fix", "U|R|$GPRMC,123519,V,4807.038,N,01131.000,E,1,1",
+                  [1, 7, 42, 0, 0, 0, 0, 0, 0])
             gga = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,100.0,M,46.9,M,,"
             compare_nmea_bundle("RMC then GGA bundle", nmea, gga)
             compare_nmea_bundle("GGA then RMC bundle", gga, nmea)

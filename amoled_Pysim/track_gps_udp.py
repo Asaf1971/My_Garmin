@@ -24,7 +24,7 @@ TICK_SECONDS = 0.5
 
 def _utc_timestamp(sample: GpsSample, when: datetime | None) -> datetime:
     if when is None:
-        timestamp = sample.timestamp_sec
+        timestamp = sample.utc_epoch_sec if sample.utc_epoch_sec is not None else sample.timestamp_sec
         if not math.isfinite(timestamp) or timestamp < 0:
             raise ValueError("GPS sample timestamp must be finite and nonnegative")
         when = datetime.fromtimestamp(timestamp, timezone.utc)
@@ -55,9 +55,11 @@ def _nmea_coordinate(value: float, latitude: bool) -> tuple[str, str]:
     )
 
 
-def format_rmc(sample: GpsSample, when: datetime | None = None) -> bytes:
+def format_rmc(sample: GpsSample, when: datetime | None = None, *, talker: str = "GP") -> bytes:
     """Encode one GPS sample as a checksummed NMEA RMC sentence."""
     when = _utc_timestamp(sample, when)
+    if talker not in ("GP", "GN"):
+        raise ValueError("NMEA talker must be GP or GN")
     if not math.isfinite(sample.speed_mps) or sample.speed_mps < 0:
         raise ValueError("GPS speed must be finite and nonnegative")
     if not math.isfinite(sample.bearing_deg):
@@ -68,7 +70,7 @@ def format_rmc(sample: GpsSample, when: datetime | None = None) -> bytes:
     bearing = sample.bearing_deg % 360.0
     status = "A" if sample.valid else "V"
     body = (
-        f"GPRMC,{_nmea_time(when)},{status},{lat},{lat_hemi},{lon},{lon_hemi},"
+        f"{talker}RMC,{_nmea_time(when)},{status},{lat},{lat_hemi},{lon},{lon_hemi},"
         f"{knots:.2f},{bearing:.2f},{when:%d%m%y},,,A"
     )
     return _sentence(body)
@@ -78,13 +80,23 @@ def format_gga(
     sample: GpsSample,
     when: datetime | None = None,
     *,
-    satellites: int = 8,
-    hdop: float = 0.9,
-    geoid_separation_m: float = 0.0,
+    satellites: int | None = None,
+    hdop: float | None = None,
+    geoid_separation_m: float | None = None,
     altitude_available: bool | None = None,
+    talker: str = "GP",
 ) -> bytes:
     """Encode one GPS sample as a checksummed NMEA GGA sentence."""
     when = _utc_timestamp(sample, when)
+    if talker not in ("GP", "GN"):
+        raise ValueError("NMEA talker must be GP or GN")
+    satellites = satellites if satellites is not None else (
+        sample.satellites if sample.satellites is not None else 8
+    )
+    hdop = hdop if hdop is not None else (sample.hdop if sample.hdop is not None else 0.9)
+    geoid_separation_m = geoid_separation_m if geoid_separation_m is not None else (
+        sample.geoid_sep_m if sample.geoid_sep_m is not None else 0.0
+    )
     if not isinstance(satellites, int) or isinstance(satellites, bool) or not 0 <= satellites <= 99:
         raise ValueError("satellite count must be an integer in 0..99")
     if not math.isfinite(hdop) or hdop < 0:
@@ -97,18 +109,20 @@ def format_gga(
     has_altitude = (
         altitude_available
         if altitude_available is not None
-        else sample.alt_m is not None and math.isfinite(sample.alt_m)
+        else sample.altitude_available and sample.alt_m is not None and math.isfinite(sample.alt_m)
     )
     altitude = (
         f"{sample.alt_m:.1f}"
         if sample.valid and has_altitude and sample.alt_m is not None and math.isfinite(sample.alt_m)
         else ""
     )
-    quality = 1 if sample.valid else 0
+    quality = (sample.fix_quality if sample.fix_quality is not None else 1) if sample.valid else 0
+    if isinstance(quality, bool) or not isinstance(quality, int) or (sample.valid and not 1 <= quality <= 9):
+        raise ValueError("valid GGA fix quality must be an integer in 1..9")
     satellite_field = satellites if sample.valid else 0
     hdop_field = f"{hdop:.1f}" if sample.valid else ""
     body = (
-        f"GPGGA,{_nmea_time(when)},{lat},{lat_hemi},{lon},{lon_hemi},"
+        f"{talker}GGA,{_nmea_time(when)},{lat},{lat_hemi},{lon},{lon_hemi},"
         f"{quality},{satellite_field:02d},{hdop_field},{altitude},M,"
         f"{geoid_separation_m:.1f},M,,"
     )
@@ -125,6 +139,8 @@ def _sample_when(
         if point_time.tzinfo is None:
             point_time = point_time.replace(tzinfo=timezone.utc)
         return point_time.astimezone(timezone.utc)
+    if sample.utc_epoch_sec is not None:
+        return datetime.fromtimestamp(sample.utc_epoch_sec, timezone.utc)
     elapsed = sample.timestamp_sec
     if not math.isfinite(elapsed) or elapsed < 0:
         elapsed = 0.0

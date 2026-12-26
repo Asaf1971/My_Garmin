@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <limits>
 
 #ifdef _WIN32
@@ -20,6 +21,8 @@ namespace nav_recording {
 struct TrackPoint {
     double lat;
     double lon;
+    double alt_m = std::numeric_limits<double>::quiet_NaN();
+    double utc_epoch_sec = std::numeric_limits<double>::quiet_NaN();
 };
 
 inline bool acceptsFix(const core::NavigationStateMachine& state) {
@@ -104,24 +107,44 @@ public:
     bool begin(int descriptor) {
         descriptor_ = descriptor;
         if (descriptor_ < 0) return false;
+        last_ms_ = -1;
         static const char header[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
             "<gpx version=\"1.1\" creator=\"Garmin AMOLED\" "
             "xmlns=\"http://www.topografix.com/GPX/1/1\" "
+            "xmlns:gpxtpx=\"http://www.garmin.com/xmlschemas/TrackPointExtension/v1\" "
             "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
             "xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 "
             "http://www.topografix.com/GPX/1/1/gpx.xsd\">\n"
             "  <metadata><name>Garmin AMOLED recording</name></metadata>\n"
-            "  <trk><name>Garmin AMOLED recording</name><trkseg>\n";
+            "  <trk><name>Garmin AMOLED recording</name><type>cycling</type><trkseg>\n";
         return write(header);
     }
 
     bool append(const TrackPoint& point) {
-        char line[96];
+        if (!std::isfinite(point.lat) || point.lat < -90 || point.lat > 90 ||
+            !std::isfinite(point.lon) || point.lon < -180 || point.lon > 180 ||
+            !std::isfinite(point.utc_epoch_sec) || point.utc_epoch_sec < 0 ||
+            point.utc_epoch_sec >= 4102444800.0 ||
+            (!std::isnan(point.alt_m) && !std::isfinite(point.alt_m))) return false;
+        const auto milliseconds = static_cast<int64_t>(std::floor(point.utc_epoch_sec * 1000.0));
+        if (milliseconds <= last_ms_) return false;
+        const std::time_t seconds = static_cast<std::time_t>(milliseconds / 1000);
+        const std::tm* utc = std::gmtime(&seconds);
+        if (!utc) return false;
+        char time[40], elevation[64] = {};
+        if (std::strftime(time, sizeof(time), "%Y-%m-%dT%H:%M:%S", utc) == 0) return false;
+        if (!std::isnan(point.alt_m)) {
+            const int n = std::snprintf(elevation, sizeof(elevation), "<ele>%.1f</ele>", point.alt_m);
+            if (n < 0 || static_cast<size_t>(n) >= sizeof(elevation)) return false;
+        }
+        char line[240];
         const int length = std::snprintf(line, sizeof(line),
-            "    <trkpt lat=\"%.7f\" lon=\"%.7f\"></trkpt>\n", point.lat, point.lon);
+            "    <trkpt lat=\"%.7f\" lon=\"%.7f\">%s<time>%s.%03dZ</time></trkpt>\n",
+            point.lat, point.lon, elevation, time, static_cast<int>(milliseconds % 1000));
         if (length < 0 || static_cast<size_t>(length) >= sizeof(line) ||
             !write(line)) return false;
+        last_ms_ = milliseconds;
         return true;
     }
 
@@ -160,6 +183,7 @@ private:
 
     Sync sync_;
     int descriptor_ = -1;
+    int64_t last_ms_ = -1;
 };
 
 }  // namespace nav_recording

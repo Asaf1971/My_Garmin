@@ -1,14 +1,82 @@
 import unittest
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from amoled_Pysim.comm_and_io import GpsSample, load_track_points
+import gpxpy
+
+from amoled_Pysim.comm_and_io import GpsSample, GpxRecorder, load_track_points, validate_gps_sample
 from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_sentence
 from amoled_Pysim.track_gps_udp import _sample_when, format_gga, format_rmc
 
 
 class TrackGpsUdpTests(unittest.TestCase):
+    def test_metadata_talker_and_no_fix_after_valid_update(self):
+        when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        sample = GpsSample("UDP", 1, 1, 32.75, 35.24, alt_m=100,
+                           utc_epoch_sec=when.timestamp())
+        packet = (format_rmc(sample, talker="GN") + format_gga(sample, talker="GN") +
+                  b"$GNVTG,1,T,,M,1,N,1,K\r\n$GNGSA,A,3\r\n$GNZDA,123456,20,12,2026,,\r\n")
+        receiver = LiveGpsUdpReceiver()
+        receiver._process_datagram(packet)
+        snapshot = receiver.get_snapshot()
+        self.assertTrue(snapshot["valid"])
+        self.assertEqual(snapshot["point"]["utc_epoch_sec"], when.timestamp())
+        self.assertEqual(snapshot["point"]["fix_quality"], 1)
+        self.assertEqual(snapshot["point"]["satellites"], 8)
+        self.assertEqual(snapshot["point"]["hdop"], 0.9)
+        receiver._process_datagram(b"$GNGGA,123457,,,,,0,00,,,,,,,\r\n")
+        snapshot = receiver.get_snapshot()
+        self.assertFalse(snapshot["valid"])
+        self.assertIsNone(snapshot["point"])
+        self.assertEqual(snapshot["status"]["fix_quality"], 0)
+        receiver._process_datagram(b"$GPRMC,123458,V,,,,,,,\r\n")
+        self.assertFalse(receiver.get_snapshot()["valid"])
+        self.assertEqual(receiver.get_snapshot()["status"]["type"], "RMC")
+        self.assertFalse(validate_gps_sample(GpsSample("UDP", 1, 1, 0, 0, hdop=float("nan"))).accepted)
+
+    def test_gpx_export_retains_data_and_rejects_bad_points(self):
+        with TemporaryDirectory() as directory:
+            recorder = GpxRecorder(Path(directory))
+            path = recorder.start_new()
+            self.assertFalse(path.exists())
+            point = {"lat": 32.75, "lon": 35.24, "ele": 123.4,
+                     "time": "2026-12-20T12:34:56.250000Z",
+                     "heart_rate": 140, "cadence": 80, "temperature": 23.5}
+            recorder.record_point(point)
+            for bad in (point, dict(point, time=None),
+                        dict(point, time=datetime(2026, 12, 20, 12, 34, 57)),
+                        dict(point, lat=float("nan"), time="2026-12-20T12:34:57Z")):
+                with self.assertRaises(ValueError):
+                    recorder.record_point(bad)
+            recorder.close()
+            root = ET.parse(path).getroot()
+            ns = {"g": "http://www.topografix.com/GPX/1/1",
+                  "t": "http://www.garmin.com/xmlschemas/TrackPointExtension/v1"}
+            self.assertEqual(root.findtext("g:trk/g:type", namespaces=ns), "cycling")
+            self.assertEqual(root.findtext(".//g:trkpt/g:ele", namespaces=ns), "123.4")
+            self.assertEqual(root.findtext(".//g:trkpt/g:time", namespaces=ns),
+                             "2026-12-20T12:34:56.250000Z")
+            self.assertEqual(root.findtext(".//t:TrackPointExtension/t:hr", namespaces=ns), "140")
+            with path.open(encoding="utf-8") as file:
+                parsed = gpxpy.parse(file)
+            self.assertEqual(parsed.tracks[0].segments[0].points[0].elevation, 123.4)
+
+    def test_gpx_sync_failure_never_publishes_partial_file(self):
+        with TemporaryDirectory() as directory:
+            recorder = GpxRecorder(Path(directory))
+            path = recorder.start_new()
+            recorder.record_point({"lat": 32, "lon": 35, "time": "2026-12-20T12:34:56Z"})
+            with patch("amoled_Pysim.comm_and_io.os.fsync", side_effect=OSError("sync failed")):
+                with self.assertRaises(OSError):
+                    recorder.close()
+            self.assertFalse(path.exists())
+            self.assertFalse(recorder.active)
+            with self.assertRaises(RuntimeError):
+                recorder.close()
+
     def test_rmc_and_gga_share_utc_time_and_gga_carries_altitude(self):
         sample = GpsSample(
             source="GPX", seq=1, timestamp_sec=0.5,
@@ -56,8 +124,8 @@ class TrackGpsUdpTests(unittest.TestCase):
 
         self.assertEqual(rmc.split("*", 1)[0].split(",")[2], "V")
         self.assertEqual(invalid_gga.split("*", 1)[0].split(",")[6], "0")
-        self.assertIsNone(parse_nmea_sentence(rmc))
-        self.assertIsNone(parse_nmea_sentence(invalid_gga))
+        self.assertFalse(parse_nmea_sentence(rmc)["valid"])
+        self.assertFalse(parse_nmea_sentence(invalid_gga)["valid"])
         nan_altitude = GpsSample(
             source="GPX", seq=1, timestamp_sec=1.0, lat=32.75, lon=35.24,
             alt_m=float("nan"),

@@ -43,6 +43,12 @@ struct GpsSample {
     double speed_mps = 0.0;
     double bearing_deg = 0.0;
     bool valid = true;
+    std::optional<int> fix_quality;
+    std::optional<int> satellites;
+    std::optional<double> hdop;
+    std::optional<double> geoid_sep_m;
+    std::optional<double> utc_epoch_sec;
+    bool altitude_available = true;
 };
 
 struct NavTickInput {
@@ -145,8 +151,8 @@ struct UdpIngressResult {
     std::optional<ScenarioInfo> scenario;
 };
 
-// The caller owns the socket and supplies sequence/time for NMEA. The last valid
-// RMC/GGA sentence is returned; absent sentence fields default to zero.
+// The caller owns the socket and supplies sequence/monotonic time for NMEA.
+// Complementary RMC/GGA sentences in a datagram are merged by fix time.
 // Snapshot tile zoom values are indices (zoom - 11), matching nav_udp_protocol.
 class UdpIngress {
 public:

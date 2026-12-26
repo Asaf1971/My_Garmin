@@ -86,7 +86,7 @@ The required app sources are:
 
 - `src/navigation_render/main.cpp`
 - `src/navigation_render/rtc_clock.h`, `ui_layout.h`, `button_controls.h`,
-  and `recording_track.h`
+  `recording_track.h`, and `wifi_network.h`
 - `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
 - `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
 - `cpp_core_parity/comm_and_io.cpp` and `.h`
@@ -96,11 +96,11 @@ The required app sources are:
 - `navigation_render_build.py` and the `navigation_render` PlatformIO target
 
 To receive GPS over UDP, create `imoled_config.h` from
-`src/navigation/imoled_config.example.h` if needed, then set the board's
-Wi-Fi credentials and UDP port. Without Wi-Fi configuration the menu still
-starts, but GPS over UDP is unavailable and a serial error is reported. Keep
-the configured header and resulting firmware private. Build and flash from the
-repository root:
+`src/navigation/imoled_config.example.h` if needed, then set the board's Wi-Fi
+credentials and UDP port. For hotspot use, set `kWifiApPassword` locally to a
+private WPA2 passphrase of 8–63 characters. The empty example password disables
+the AP and logs an error; it never creates an open network. Keep the configured
+header and resulting firmware private. Build and flash from the repository root:
 
 ```powershell
 $Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
@@ -109,8 +109,38 @@ $Pio = Join-Path $env:USERPROFILE ".platformio\penv\Scripts\platformio.exe"
 & $Pio device monitor -d hw\esp32_amoled_v2 -b 115200
 ```
 
+#### Direct phone connection (SoftAP)
+
+1. In `imoled_config.h`, set the AP passphrase and optionally change
+   `kWifiApSsid`, `kWifiApChannel` (1–13), `kWifiApIp`, or
+   `kWifiStaTimeoutMs`. The default IP is `192.168.4.1` with a `/24` subnet
+   and gateway equal to the AP IP. `kDesktopPort` (default `5005`) is shared
+   by STA and AP.
+2. Select `nav_wifi::Mode::AP_ONLY` for rides, or leave
+   `STA_WITH_AP_FALLBACK` to try STA first and start the AP after 15 seconds
+   without a connection. `STA_ONLY` disables the AP. Rebuild and upload.
+3. Join the configured AP on the phone. If the phone warns that the network
+   has no internet, choose to stay connected. In the phone's GPS/NMEA sender,
+   configure **UDP**, destination `192.168.4.1`, and port `5005` (or the
+   configured AP IP and `kDesktopPort`).
+4. Check serial output: `[WIFI] AP started` gives the IP, and `[STATUS]`
+   reports `net=AP`, AP clients, and UDP readiness. Send GPS and check for
+   navigation updates. The UDP protocol is unauthenticated; only connect
+   trusted devices to this WPA2-protected AP.
+
+The fallback AP remains enabled if STA reconnects. In concurrent STA+AP mode,
+the radio shares a channel with the upstream access point, so reconnecting STA
+may briefly interrupt phone Wi-Fi. UDP is rebound on interface transitions.
+
+For a laptop connected to the board's AP, the existing sender is
+`track_gps_udp.py` (there is no `track_gps_udp_2.py` in this branch):
+
+```powershell
+.\.venv\Scripts\python.exe amoled_Pysim\track_gps_udp.py --board-ip 192.168.4.1 --port 5005
+```
+
 The board receives GPS fixes only. Send `track01.gpx` from another terminal,
-substituting the board IP and using the same port configured in
+over home Wi-Fi, substituting the board's STA IP and using the same port configured in
 `imoled_config.h`:
 
 ```powershell
@@ -120,8 +150,10 @@ substituting the board IP and using the same port configured in
 The Python sender runs at 2 Hz and sends one UDP datagram per fix containing
 checksummed `$GPRMC` and `$GPGGA` sentences with a shared UTC timestamp. RMC
 provides position, speed and bearing; GGA provides fix quality and GPX altitude.
-The hardware parser merges both lines into one GPS sample, preserving RMC speed
-and bearing alongside GGA altitude. Use `--sentences rmc` or `--sentences gga`
+The hardware parser merges both lines with matching times into one GPS sample,
+preserving RMC speed, bearing and UTC alongside GGA altitude and fix metadata.
+Void RMC or zero-quality GGA reports loss of fix; GSA, GSV, VTG and ZDA
+sentences are ignored. Use `--sentences rmc` or `--sentences gga`
 to select one sentence, `--loop` to repeat the track, and `--steps` to cap the
 number of transmitted fixes. GGA defaults to 8 satellites, 0.9 HDOP and 0.0 m
 geoid separation; `--satellites`, `--hdop` and `--geoid-separation` override
@@ -148,11 +180,15 @@ track file is written to the SD card during the session. On stop, the complete
 track is exported as a Strava-compatible GPX 1.1 file at
 `/recordings/track-NNNNNN.gpx`. Paused fixes are omitted; the trail connects
 the last pre-pause point to the first resumed point. Stopping clears the
-displayed trail but keeps the GPX file. Files contain latitude and longitude
-only; the GPS ingress does not preserve an absolute timestamp or distinguish
-missing altitude. The serial log reports buffering, save completion and
-errors; a storage or PSRAM error stops the recording and displays `GPX ERROR`
-on the map. Incomplete files are removed after write failures when possible.
+displayed trail but keeps the GPX file. Points include UTC timestamps and
+altitude when available. GPS UTC takes precedence; otherwise the RTC is
+interpreted using `NAV_RTC_UTC_OFFSET_MINUTES`, which defaults to +120 minutes
+and does not automatically adjust for daylight saving time. Fixes with missing
+or non-increasing timestamps are rejected and reported as `GPX ERROR`; an
+RTC-only stream can therefore record at most one point per second. The GPX
+is written to a temporary file, synced and closed before being renamed.
+Storage or PSRAM errors stop the recording. Incomplete files are removed after
+write failures when possible.
 
 The BOOT button is the top control and PWR is the bottom control. On the map,
 a short BOOT press starts, pauses, or resumes recording; hold it for one

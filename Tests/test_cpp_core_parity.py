@@ -6,11 +6,70 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
+
+from amoled_Pysim.comm_and_io import GpsSample
+from amoled_Pysim.track_gps_udp import format_gga, format_rmc
 
 from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_wifi_modes_fallback_reconnect_and_udp_rebinding(self):
+        with tempfile.TemporaryDirectory(prefix="wifi_lifecycle_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            result = subprocess.run([str(exe)], input="WIFI_LIFECYCLE\n", text=True,
+                                    capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip().split("|"), ["1"] * 18)
+
+    def test_nmea_and_recording_metadata_pipeline(self):
+        when = datetime(2026, 12, 20, 12, 34, 56, 250000, tzinfo=timezone.utc)
+        sample = GpsSample("UDP", 1, 0, 32.75, 35.24, alt_m=123.4)
+        rmc = format_rmc(sample, when, talker="GN").decode().strip()
+        gga = format_gga(sample, when, talker="GN").decode().strip()
+        nofix = "$GNGGA,123456.25,,,,,0,00,,,,,,,"
+        commands = [
+            f"NMEA_EXT|{rmc}|{gga}|$GNVTG,1,T,,M,1,N,1,K|$GNGSA,A,3|$GNZDA,123456,20,12,2026,,",
+            f"NMEA_EXT|{gga}|{rmc}",
+            f"NMEA_EXT|{rmc}|{nofix}",
+            "NMEA_EXT|$GPRMC,123456,V,,,,,,,",
+            "NMEA_EXT|$GNVTG,1,T,,M,1,N,1,K",
+            "RTC_EPOCH",
+            "GPX_GUARD",
+            "GPX_HEX",
+            "NMEA_GAIN|$GPGGA,123456,3245.0000,N,03514.4000,E,1,08,0.9,100.0,M,0,M,,"
+            "|$GPRMC,123457,A,3245.0000,N,03514.4000,E,0,0,201226,,,"
+            "|$GPGGA,123458,3245.0000,N,03514.4000,E,1,08,0.9,125.0,M,0,M,,",
+        ]
+        with tempfile.TemporaryDirectory(prefix="navigation_recording_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            result = subprocess.run([str(exe)], input="\n".join(commands) + "\n",
+                                    text=True, capture_output=True, check=True)
+        lines = result.stdout.splitlines()
+        for line in lines[:2]:
+            values = line.split("|")
+            self.assertEqual(values[:3], ["1", "1", "1"])
+            self.assertAlmostEqual(float(values[5]), 123.4)
+            self.assertEqual(values[6:9], ["1", "1", "8"])
+            self.assertAlmostEqual(float(values[9]), 0.9)
+            self.assertAlmostEqual(float(values[11]), when.timestamp())
+            self.assertEqual(values[12], "1")
+        self.assertEqual(lines[2].split("|")[2], "0")
+        self.assertEqual(lines[3].split("|")[2], "0")
+        self.assertEqual(lines[4], "1|0")
+        rtc = lines[5].split("|")
+        self.assertEqual((rtc[0], rtc[2]), ("1", "1"))
+        self.assertEqual(float(rtc[1]), datetime(2026, 12, 20, 10, 34, 56, tzinfo=timezone.utc).timestamp())
+        self.assertEqual(lines[6], "1|1|1|1|1|1|1")
+        root = ET.fromstring(bytes.fromhex(lines[7]))
+        ns = {"g": "http://www.topografix.com/GPX/1/1"}
+        points = root.findall(".//g:trkpt", ns)
+        self.assertEqual(root.findtext("g:trk/g:type", namespaces=ns), "cycling")
+        self.assertEqual([p.findtext("g:ele", namespaces=ns) for p in points], ["100.0", "102.0"])
+        self.assertEqual([p.findtext("g:time", namespaces=ns) for p in points],
+                         ["2026-12-20T12:34:56.000Z", "2026-12-20T12:34:56.500Z"])
+        self.assertEqual(lines[8], "1|25")
+
     def test_hardware_holds_position_and_zoom_preserves_panned_map_center(self):
         requests = [
             "GPS_HOLD",

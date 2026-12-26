@@ -2,28 +2,30 @@ import socket
 import threading
 import time
 import math
+from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 
 NMEA_PAIR_WINDOW_SECONDS = 0.4
 
 
-def _nmea_to_decimal_deg(raw_val: str, hemi: str) -> Optional[float]:
+def _nmea_to_decimal_deg(raw_val: str, hemi: str, latitude: bool) -> Optional[float]:
     """
     ממיר קואורדינטה בפורמט NMEA (ddmm.mmmm או dddmm.mmmm) למעלות עשרוניות.
     """
-    if not raw_val or "." not in raw_val:
+    if not raw_val or hemi not in (("N", "S") if latitude else ("E", "W")):
         return None
     try:
-        dot_idx = raw_val.index(".")
-        deg_len = dot_idx - 2
-        if deg_len <= 0:
+        encoded = float(raw_val)
+        if not math.isfinite(encoded) or encoded < 0:
             return None
-        degrees = float(raw_val[:deg_len])
-        minutes = float(raw_val[deg_len:])
+        degrees = math.floor(encoded / 100)
+        minutes = encoded - degrees * 100
+        if minutes >= 60:
+            return None
         dec = degrees + (minutes / 60.0)
         if hemi in ("S", "W"):
             dec = -dec
-        return dec
+        return dec if abs(dec) <= (90 if latitude else 180) else None
     except ValueError:
         return None
 
@@ -35,7 +37,7 @@ def _verify_nmea_checksum(sentence: str) -> bool:
     if "*" not in sentence:
         return True  # מאפשר שורות בדיקה ללא checksum
     body, csum_str = sentence[1:].split("*", 1)
-    if len(csum_str) < 2:
+    if len(csum_str) != 2 or any(c not in "0123456789abcdefABCDEF" for c in csum_str):
         return False
     try:
         expected = int(csum_str[:2], 16)
@@ -62,16 +64,48 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
         return None
 
     msg_type = parts[0][-3:].upper()
+    if msg_type in ("RMC", "GGA") and parts[1]:
+        clock = parts[1]
+        try:
+            if (len(clock) < 6 or not clock[:6].isdigit() or
+                (len(clock) > 6 and (clock[6] != "." or not clock[7:].isdigit())) or
+                int(clock[:2]) > 23 or int(clock[2:4]) > 59 or
+                not 0 <= float(clock[4:]) < 60):
+                return None
+        except ValueError:
+            return None
 
     if msg_type == "RMC":
         # $GPRMC,hhmmss.ss,A,llll.ll,a,yyyyy.yy,a,x.x,x.x,ddmmyy,x.x,a*hh
         if len(parts) < 9:
             return None
         status = parts[2].upper()
-        if status != "A":  # A = Active/Valid, V = Void
+        if status not in ("A", "V"):
             return None
-        lat = _nmea_to_decimal_deg(parts[3], parts[4].upper())
-        lon = _nmea_to_decimal_deg(parts[5], parts[6].upper())
+        utc_epoch_sec = None
+        if len(parts) > 9 and parts[9]:
+            try:
+                date, clock = parts[9], parts[1]
+                if len(date) != 6 or not date.isdigit() or len(clock) < 6:
+                    return None
+                year = int(date[4:6])
+                year += 1900 if year >= 80 else 2000
+                seconds = float(clock[4:])
+                whole = int(seconds)
+                utc_epoch_sec = datetime(
+                    year, int(date[2:4]), int(date[0:2]),
+                    int(clock[:2]), int(clock[2:4]), whole, tzinfo=timezone.utc,
+                ).timestamp() + (seconds - whole)
+            except (ValueError, OverflowError):
+                return None
+        if status == "V":
+            return {
+                "type": "RMC", "valid": False, "nmea_time": parts[1],
+                "utc_epoch_sec": utc_epoch_sec, "has_rmc": True, "has_gga": False,
+                "last_raw": line, "sentence_count": 1,
+            }
+        lat = _nmea_to_decimal_deg(parts[3], parts[4].upper(), True)
+        lon = _nmea_to_decimal_deg(parts[5], parts[6].upper(), False)
         if lat is None or lon is None:
             return None
 
@@ -81,17 +115,23 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
                 knots = float(parts[7])
                 speed_mps = knots * 0.514444
             except ValueError:
-                pass
+                return None
+            if not math.isfinite(speed_mps) or speed_mps < 0:
+                return None
 
         bearing_deg = None
         if parts[8]:
             try:
-                bearing_deg = float(parts[8]) % 360.0
+                bearing_deg = float(parts[8])
             except ValueError:
-                pass
+                return None
+            if not math.isfinite(bearing_deg):
+                return None
+            bearing_deg %= 360.0
 
         return {
             "type": "RMC",
+            "valid": True,
             "lat": lat,
             "lon": lon,
             "speed_mps": speed_mps,
@@ -99,6 +139,7 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
             "ele": None,
             "timestamp": time.time(),
             "nmea_time": parts[1],
+            "utc_epoch_sec": utc_epoch_sec,
             "has_rmc": True,
             "has_gga": False,
             "last_raw": line,
@@ -109,11 +150,31 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
         # $GPGGA,hhmmss.ss,llll.ll,a,yyyyy.yy,a,x,xx,x.x,x.x,M,x.x,M,x.x,xxxx*hh
         if len(parts) < 10:
             return None
-        fix_quality = parts[6]
-        if fix_quality in ("", "0"):
+        if (not parts[6].isdigit() or len(parts[6]) > 2 or
+            (parts[7] and (not parts[7].isdigit() or len(parts[7]) > 2))):
             return None
-        lat = _nmea_to_decimal_deg(parts[2], parts[3].upper())
-        lon = _nmea_to_decimal_deg(parts[4], parts[5].upper())
+        try:
+            fix_quality = int(parts[6])
+            satellites = int(parts[7]) if parts[7] else None
+            hdop = float(parts[8]) if parts[8] else None
+            geoid = float(parts[11]) if len(parts) > 11 and parts[11] else None
+        except ValueError:
+            return None
+        if (not 0 <= fix_quality <= 9 or
+            (satellites is not None and not 0 <= satellites <= 99) or
+            (hdop is not None and (not math.isfinite(hdop) or hdop < 0)) or
+            (geoid is not None and (not math.isfinite(geoid) or
+                                   (len(parts) > 12 and parts[12] != "M")))):
+            return None
+        if fix_quality == 0:
+            return {
+                "type": "GGA", "valid": False, "nmea_time": parts[1],
+                "fix_quality": fix_quality, "satellites": satellites, "hdop": hdop,
+                "geoid_sep_m": geoid, "has_rmc": False, "has_gga": True,
+                "last_raw": line, "sentence_count": 1,
+            }
+        lat = _nmea_to_decimal_deg(parts[2], parts[3].upper(), True)
+        lon = _nmea_to_decimal_deg(parts[4], parts[5].upper(), False)
         if lat is None or lon is None:
             return None
 
@@ -122,10 +183,13 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
             try:
                 ele = float(parts[9])
             except ValueError:
-                pass
+                return None
+            if not math.isfinite(ele) or (len(parts) > 10 and parts[10] != "M"):
+                return None
 
         return {
             "type": "GGA",
+            "valid": True,
             "lat": lat,
             "lon": lon,
             "speed_mps": None,
@@ -133,6 +197,10 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
             "ele": ele,
             "timestamp": time.time(),
             "nmea_time": parts[1],
+            "fix_quality": fix_quality,
+            "satellites": satellites,
+            "hdop": hdop,
+            "geoid_sep_m": geoid,
             "has_rmc": False,
             "has_gga": True,
             "last_raw": line,
@@ -150,7 +218,7 @@ def parse_nmea_datagram(data: str) -> list[Dict[str, Any]]:
         if not parsed:
             continue
         nmea_time = parsed["nmea_time"]
-        key = nmea_time if nmea_time else f"line:{line_number}"
+        key = float(nmea_time) if nmea_time else f"line:{line_number}"
         fix = fixes.get(key)
         if fix is None:
             fix = dict(parsed)
@@ -159,18 +227,28 @@ def parse_nmea_datagram(data: str) -> list[Dict[str, Any]]:
             fix["sentence_count"] = 0
             fixes[key] = fix
 
-        if parsed["has_rmc"]:
+        fix["valid"] = fix["valid"] and parsed["valid"]
+        if parsed["has_rmc"] and parsed["valid"]:
             fix.update(
                 lat=parsed["lat"],
                 lon=parsed["lon"],
                 speed_mps=parsed["speed_mps"],
                 bearing_deg=parsed["bearing_deg"],
                 has_rmc=True,
+                utc_epoch_sec=parsed["utc_epoch_sec"],
             )
-        if parsed["has_gga"]:
+        elif parsed["has_rmc"]:
+            fix.update(has_rmc=True, utc_epoch_sec=parsed.get("utc_epoch_sec"))
+        if parsed["has_gga"] and parsed["valid"]:
             if not fix["has_rmc"]:
                 fix.update(lat=parsed["lat"], lon=parsed["lon"])
-            fix.update(ele=parsed["ele"], has_gga=True)
+            fix.update(ele=parsed["ele"], has_gga=True,
+                       fix_quality=parsed["fix_quality"], satellites=parsed["satellites"],
+                       hdop=parsed["hdop"], geoid_sep_m=parsed["geoid_sep_m"])
+        elif parsed["has_gga"]:
+            fix.update(has_gga=True, fix_quality=parsed["fix_quality"],
+                       satellites=parsed["satellites"], hdop=parsed["hdop"],
+                       geoid_sep_m=parsed["geoid_sep_m"])
         fix["sentence_count"] += 1
         fix["last_raw"] = parsed["last_raw"]
 
@@ -195,6 +273,8 @@ class LiveGpsUdpReceiver:
         self.last_raw_line = ""
         self.last_fix_time = 0.0
         self.latest_point: Optional[Dict[str, Any]] = None
+        self.has_fix = False
+        self.last_status: Optional[Dict[str, Any]] = None
         self.sample_seq = 0
 
         self._prev_lat: Optional[float] = None
@@ -259,7 +339,15 @@ class LiveGpsUdpReceiver:
                 self.last_raw_line = fixes[-1]["last_raw"]
 
         for parsed in fixes:
-            self._queue_fix(parsed)
+            if not parsed["valid"]:
+                with self._lock:
+                    self._pending_fix = None
+                    self.latest_point = None
+                    self.has_fix = False
+                    self.last_status = dict(parsed)
+                    self.sample_seq += 1
+            else:
+                self._queue_fix(parsed)
 
     def _merge_fixes(self, first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
         merged = dict(first)
@@ -270,11 +358,14 @@ class LiveGpsUdpReceiver:
                 speed_mps=second["speed_mps"],
                 bearing_deg=second["bearing_deg"],
                 has_rmc=True,
+                utc_epoch_sec=second.get("utc_epoch_sec"),
             )
         if second["has_gga"]:
             if not merged["has_rmc"]:
                 merged.update(lat=second["lat"], lon=second["lon"])
-            merged.update(ele=second["ele"], has_gga=True)
+            merged.update(ele=second["ele"], has_gga=True,
+                          fix_quality=second.get("fix_quality"), satellites=second.get("satellites"),
+                          hdop=second.get("hdop"), geoid_sep_m=second.get("geoid_sep_m"))
         merged["sentence_count"] += second["sentence_count"]
         merged["last_raw"] = second["last_raw"]
         return merged
@@ -287,7 +378,8 @@ class LiveGpsUdpReceiver:
             same_time = (
                 pending is not None
                 and parsed["nmea_time"]
-                and parsed["nmea_time"] == pending["nmea_time"]
+                and pending["nmea_time"]
+                and float(parsed["nmea_time"]) == float(pending["nmea_time"])
                 and monotonic_now - self._pending_fix_since <= NMEA_PAIR_WINDOW_SECONDS
             )
             if same_time:
@@ -328,10 +420,14 @@ class LiveGpsUdpReceiver:
 
         with self._lock:
             self.last_fix_time = now
+            self.has_fix = True
+            self.last_status = dict(parsed)
             if parsed["has_gga"]:
                 self._has_altitude = parsed["ele"] is not None
                 if self._has_altitude:
                     self._last_ele = parsed["ele"]
+            else:
+                self._has_altitude = False
 
             if parsed["speed_mps"] is not None:
                 self._last_speed = parsed["speed_mps"]
@@ -357,10 +453,15 @@ class LiveGpsUdpReceiver:
                 "lon": lon,
                 "ele": self._last_ele if self._has_altitude else None,
                 "has_altitude": self._has_altitude,
-                "time": now,
+                "time": parsed.get("utc_epoch_sec") if parsed.get("utc_epoch_sec") is not None else now,
                 "speed_mps": self._last_speed,
                 "bearing_deg": self._last_bearing,
                 "has_rmc": parsed["has_rmc"],
+                "utc_epoch_sec": parsed.get("utc_epoch_sec"),
+                "fix_quality": parsed.get("fix_quality"),
+                "satellites": parsed.get("satellites"),
+                "hdop": parsed.get("hdop"),
+                "geoid_sep_m": parsed.get("geoid_sep_m"),
             }
 
     def get_snapshot(self):
@@ -374,4 +475,6 @@ class LiveGpsUdpReceiver:
                 "packets": self.packets_received,
                 "sentences": self.valid_sentences,
                 "last_raw": self.last_raw_line,
+                "valid": self.has_fix,
+                "status": dict(self.last_status) if self.last_status else None,
             }
