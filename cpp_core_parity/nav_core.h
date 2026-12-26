@@ -37,7 +37,8 @@ private:
 class NavigationEngine {
 public:
     explicit NavigationEngine(double last_lat = 32.7940, double last_lon = 34.9896,
-                              bool has_last_known = false);
+                              bool has_last_known = false,
+                              bool extrapolate_without_gps = true);
 
     NavSolution step(const NavTickInput& tick);
     NavSolution set_last_known_pos(double lat, double lon, double alt_m);
@@ -60,6 +61,7 @@ private:
     double lat_;
     double lon_;
     bool has_fix_ever_;
+    bool extrapolate_without_gps_;
     double last_alt_m_ = 0.0;
     bool has_alt_ = false;
     double speed_kmh_ = 0.0;

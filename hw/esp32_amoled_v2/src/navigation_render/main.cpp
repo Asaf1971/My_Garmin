@@ -9,12 +9,15 @@
 #include <Wire.h>
 #include <esp_heap_caps.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <new>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #include "comm_and_io.h"
@@ -25,6 +28,8 @@
 #include "render_selection.h"
 #include "rtc_clock.h"
 #include "ui_layout.h"
+#include "button_controls.h"
+#include "recording_track.h"
 #include "../osm_single_tile.h"
 #if __has_include("../navigation/imoled_config.h")
 #include "../navigation/imoled_config.h"
@@ -42,6 +47,8 @@ using hybrid_map::kTileSize;
 using hybrid_map::kWidth;
 
 constexpr uint32_t kNavTickMs = 250;
+constexpr uint32_t kTouchPollMs = 10;
+constexpr int kFlushRows = 32;
 constexpr uint32_t kRunIdleMs = 1500;
 constexpr size_t kCacheCap = 32;
 constexpr size_t kMaxRenderTiles = 16;
@@ -53,6 +60,9 @@ constexpr char kTaskLogPath[] = "/navigation_task_log.csv";
 constexpr uint8_t kTouchAddress = 0x15;
 constexpr uint8_t kDisplayAddress = 0x20;
 constexpr uint8_t kRtcAddress = 0x51;
+constexpr uint8_t kPowerAddress = 0x34;
+constexpr uint8_t kBootButtonPin = 0;
+constexpr uint8_t kPowerKeyEdges = 0x03;
 static_assert(kCacheCap >= kMaxRenderTiles, "tile cache must hold the render set");
 static_assert(core::kZoomMaxLevel - core::kZoomMinLevel == 5,
               "z(0..5) map must match zoom limits");
@@ -86,7 +96,7 @@ const char* const kTaskNames[TASK_COUNT] = {
     "touch_and_controls", "udp_gps_ingress", "navigation_core", "map_render"
 };
 
-core::NavigationEngine navigation;
+core::NavigationEngine navigation(32.7940, 34.9896, false, false);
 core::NavigationStateMachine state(1.0);
 hybrid_map::TileCache<kCacheCap> tileCache;
 TileBuffer tileBuffers[kCacheCap];
@@ -109,6 +119,7 @@ uint32_t lastGpsMs = 0;
 uint32_t lastNavMs = 0;
 uint32_t lastStatusMs = 0;
 uint32_t lastTouchPollMs = 0;
+uint32_t maxTouchGapMs = 0;
 uint64_t simTimeMs = 0;
 uint64_t gpsSequence = 0;
 uint32_t rejectedGps = 0;
@@ -127,17 +138,33 @@ std::array<double, 2> touchStartPan{{0.0, 0.0}};
 bool touchStartPanActive = false;
 std::string menuSelection = "NAVIGATION";
 std::string currentPage = "MAP";
+nav_ui::ButtonControls buttons;
+bool powerButtonPressed = false;
+bool powerButtonReady = false;
+bool powerButtonError = false;
+uint32_t lastPowerInitMs = 0;
 char commandLine[20] = {};
 size_t commandLength = 0;
 TaskMetric taskMetrics[TASK_COUNT];
 core::UdpIngress gpsIngress(core::UdpIngressMode::RAW_GPS_FOR_CORE);
 std::vector<core::GpsSample> pendingGps;
+nav_recording::Track recordedTrack(ps_realloc, free);
+nav_recording::GpxWriter gpxWriter([](int descriptor) {
+    return fsync(descriptor) == 0;
+});
+bool recordingActive = false;
+bool recordingError = false;
+uint32_t nextRecordingNumber = 1;
+char recordingPath[48] = {};
 
 PNG* activePng = nullptr;
 TileBuffer* activeTile = nullptr;
 File pngFile;
 bool decodedRows[kTileSize];
 unsigned decodedRowCount = 0;
+
+void pollTouchAndSerial();
+void syncRecording();
 
 void reportBootError(const char* message) {
     bootFailed = true;
@@ -176,6 +203,7 @@ void pngDraw(PNGDRAW* draw) {
         decodedRows[draw->y] = true;
         ++decodedRowCount;
     }
+    if (draw->y % 8 == 0) pollTouchAndSerial();
 }
 
 bool loadPng(const char* path, TileBuffer& tile) {
@@ -271,7 +299,10 @@ void renderFrame(const core::RenderSnapshot& snapshot) {
 
     pinnedTiles = renderTiles;
     renderSlots.clear();
-    for (const CacheKey& key : renderTiles) renderSlots.push_back(acquireTile(key));
+    for (const CacheKey& key : renderTiles) {
+        renderSlots.push_back(acquireTile(key));
+        pollTouchAndSerial();
+    }
 
     int tileGrid[9];
     std::fill_n(tileGrid, 9, -1);
@@ -292,6 +323,7 @@ void renderFrame(const core::RenderSnapshot& snapshot) {
     const float dxX = static_cast<float>(geometry.cosine * geometry.scale);
     const float dxY = static_cast<float>(geometry.sine * geometry.scale);
     for (int y = 0; y < kHeight; ++y) {
+        if (y % 8 == 0) pollTouchAndSerial();
         const float sy = static_cast<float>(y - kHeight / 2);
         const float rowX = centerX - dxY * sy;
         const float rowY = centerY + dxX * sy;
@@ -318,6 +350,28 @@ void renderFrame(const core::RenderSnapshot& snapshot) {
                 framebuffer[y * kWidth + x] =
                     tileBuffers[slot].pixels[pixel.offset];
             }
+        }
+    }
+
+    for (size_t i = 1; i < recordedTrack.size(); ++i) {
+        if (i % 64 == 0) {
+            pollTouchAndSerial();
+            if (i >= recordedTrack.size()) break;
+        }
+        auto start = nav_recording::projectPoint(recordedTrack[i - 1], snapshot.zoom, geometry);
+        auto end = nav_recording::projectPoint(recordedTrack[i], snapshot.zoom, geometry);
+        if (!nav_recording::clipLine(start, end)) continue;
+        const int x0 = static_cast<int>(std::lround(start.x));
+        const int y0 = static_cast<int>(std::lround(start.y));
+        const int x1 = static_cast<int>(std::lround(end.x));
+        const int y1 = static_cast<int>(std::lround(end.y));
+        display->drawLine(x0, y0, x1, y1, GREEN);
+        if (std::abs(x1 - x0) >= std::abs(y1 - y0)) {
+            display->drawLine(x0, y0 - 1, x1, y1 - 1, GREEN);
+            display->drawLine(x0, y0 + 1, x1, y1 + 1, GREEN);
+        } else {
+            display->drawLine(x0 - 1, y0, x1 - 1, y1, GREEN);
+            display->drawLine(x0 + 1, y0, x1 + 1, y1, GREEN);
         }
     }
 
@@ -355,8 +409,7 @@ rtc_clock::Status readRtcClock(char (&label)[6]) {
 }
 
 void drawClock(const std::string& label) {
-    // Large bold olive green text on left side
-    display->setTextColor(0x8420);  // olive green
+    display->setTextColor(GREEN);
     display->setTextSize(3);
     display->setCursor(25, 10);
     display->print(label.c_str());
@@ -540,9 +593,14 @@ void drawMapHud(const core::RenderSnapshot& snapshot) {
     
     // Recording indicator
     drawRecordIcon(nav_ui::recording, snapshot.rec_state);
+    if (recordingError) drawText(10, 55, "GPX ERROR", 2, RED);
 }
 
 void renderScreen(const core::RenderSnapshot& snapshot) {
+    if (state.state == core::SystemState::POWER_OFF) {
+        display->fillScreen(BLACK);
+        return;
+    }
     if (state.state == core::SystemState::POWER_ON) drawBoot();
     else if (state.state == core::SystemState::MAIN_MENU) drawMenu(snapshot);
     else if (state.state == core::SystemState::NAV_RECORDING && currentPage == "STATS")
@@ -610,6 +668,82 @@ void finishRun() {
     runActive = false;
 }
 
+void failRecording(const char* message) {
+    Serial.printf("[GPX] ERROR %s\n", message);
+    if (!gpxWriter.close()) Serial.println("[GPX] ERROR closing file");
+    if (recordingPath[0]) {
+        if (!SD_MMC.remove(recordingPath) && SD_MMC.exists(recordingPath))
+            Serial.printf("[GPX] ERROR removing incomplete file %s\n", recordingPath);
+        recordingPath[0] = '\0';
+    }
+    recordingActive = false;
+    recordingError = true;
+    recordedTrack.clear();
+    state.stop_recording();
+}
+
+void syncRecording() {
+    if (state.nav_substate == core::NavSubState::IDLE_NAV) {
+        if (recordingActive) {
+            recordingActive = false;
+            if (recordedTrack.size() == 0) {
+                Serial.println("[GPX] No GPS points; nothing to save");
+            } else {
+                if (!SD_MMC.exists("/recordings") && !SD_MMC.mkdir("/recordings")) {
+                    failRecording("cannot create recordings directory");
+                    return;
+                }
+                char fullPath[64];
+                char candidatePath[48];
+                int descriptor = -1;
+                while (nextRecordingNumber <= 999999) {
+                    std::snprintf(candidatePath, sizeof(candidatePath),
+                                  "/recordings/track-%06lu.gpx",
+                                  static_cast<unsigned long>(nextRecordingNumber++));
+                    std::snprintf(fullPath, sizeof(fullPath), "/sdcard%s", candidatePath);
+                    descriptor = open(fullPath, O_WRONLY | O_CREAT | O_EXCL, 0666);
+                    if (descriptor >= 0) {
+                        std::snprintf(recordingPath, sizeof(recordingPath), "%s", candidatePath);
+                        break;
+                    }
+                    if (errno != EEXIST) {
+                        Serial.printf("[GPX] ERROR opening file: %s\n", std::strerror(errno));
+                        failRecording("cannot create GPX file");
+                        return;
+                    }
+                }
+                if (descriptor < 0) {
+                    failRecording("no recording filenames available");
+                    return;
+                }
+                bool writeOk = gpxWriter.begin(descriptor);
+                for (size_t i = 0; writeOk && i < recordedTrack.size(); ++i)
+                    writeOk = gpxWriter.append(recordedTrack[i]);
+                if (writeOk) {
+                    writeOk = gpxWriter.finish();
+                } else {
+                    gpxWriter.close();
+                }
+                if (!writeOk) {
+                    failRecording("cannot write GPX file");
+                    return;
+                }
+                Serial.printf("[GPX] Saved %s (%u points)\n",
+                    recordingPath, static_cast<unsigned>(recordedTrack.size()));
+                recordingPath[0] = '\0';
+            }
+            recordedTrack.clear();
+        }
+        return;
+    }
+    if (state.nav_substate == core::NavSubState::RECORDING && !recordingActive) {
+        recordedTrack.clear();
+        recordingActive = true;
+        recordingError = false;
+        Serial.println("[GPX] Buffering GPS points in PSRAM");
+    }
+}
+
 void acceptGpsPacket() {
     const int packetLength = gpsUdp.parsePacket();
     if (packetLength <= 0) return;
@@ -647,6 +781,19 @@ void acceptGpsPacket() {
     beginRun();
     lastGpsMs = millis();
     pendingGps.push_back(*result.gps_sample);
+    if (nav_recording::acceptsFix(state)) {
+        if (!recordingActive) {
+            recordedTrack.clear();
+            recordingActive = true;
+            recordingError = false;
+        }
+        const nav_recording::TrackPoint point{result.gps_sample->lat, result.gps_sample->lon};
+        if (!recordedTrack.reservePoint()) {
+            failRecording("insufficient PSRAM for recorded trail");
+        } else {
+            recordedTrack.appendReserved(point);
+        }
+    }
     state.handle_event("GPS_FIX", nullptr, result.gps_sample->seq);
     if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
 }
@@ -682,10 +829,70 @@ void handleTap(int x, int y) {
         Serial.println("[INPUT] Touch control rejected");
 }
 
+bool readPowerRegister(uint8_t reg, uint8_t& value) {
+    Wire.beginTransmission(kPowerAddress);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0 ||
+        Wire.requestFrom(kPowerAddress, static_cast<uint8_t>(1)) != 1) return false;
+    value = Wire.read();
+    return true;
+}
+
+bool writePowerRegister(uint8_t reg, uint8_t value) {
+    Wire.beginTransmission(kPowerAddress);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission(true) == 0;
+}
+
+void pollButtons(uint32_t now) {
+    buttons.update(nav_ui::Button::TOP, digitalRead(kBootButtonPin) == LOW,
+                   now, state, menuSelection);
+    if (!powerButtonReady) {
+        if (now - lastPowerInitMs < 1000) return;
+        lastPowerInitMs = now;
+        uint8_t enabled;
+        if (!readPowerRegister(0x41, enabled) ||
+            !writePowerRegister(0x41, enabled | kPowerKeyEdges) ||
+            !writePowerRegister(0x49, kPowerKeyEdges)) {
+            if (!powerButtonError) Serial.println("[BUTTON] ERROR initializing PWR key");
+            powerButtonError = true;
+            return;
+        }
+        powerButtonReady = true;
+        powerButtonError = false;
+        Serial.println("[BUTTON] PWR key ready");
+    }
+    uint8_t status;
+    if (!readPowerRegister(0x49, status) ||
+        ((status & kPowerKeyEdges) && !writePowerRegister(0x49, status & kPowerKeyEdges))) {
+        if (!powerButtonError) Serial.println("[BUTTON] ERROR reading PWR key");
+        powerButtonError = true;
+        powerButtonReady = false;
+        powerButtonPressed = false;
+        buttons.cancel(nav_ui::Button::BOTTOM);
+        return;
+    }
+    const uint8_t edges = status & kPowerKeyEdges;
+    if (edges == kPowerKeyEdges) {
+        Serial.println("[BUTTON] PWR edges missed; press discarded");
+        powerButtonPressed = false;
+        buttons.cancel(nav_ui::Button::BOTTOM);
+        return;
+    }
+    if (edges & 0x02) powerButtonPressed = true;
+    if (edges & 0x01) powerButtonPressed = false;
+    buttons.update(nav_ui::Button::BOTTOM, powerButtonPressed, now, state, menuSelection);
+}
+
 void pollTouchAndSerial() {
     const uint32_t started = micros();
-    if (millis() - lastTouchPollMs >= 20) {
-        lastTouchPollMs = millis();
+    if (millis() - lastTouchPollMs >= kTouchPollMs) {
+        const uint32_t now = millis();
+        if (lastTouchPollMs != 0)
+            maxTouchGapMs = std::max(maxTouchGapMs, now - lastTouchPollMs);
+        lastTouchPollMs = now;
+        pollButtons(lastTouchPollMs);
         uint16_t x = 0, y = 0;
         bool pressed = false;
         if (readTouch(x, y, pressed)) {
@@ -806,6 +1013,7 @@ void pollTouchAndSerial() {
             Serial.println("[INPUT] Command too long; discarded");
         }
     }
+    syncRecording();
     if (runActive) taskMetrics[TOUCH_TASK].add(micros() - started);
 }
 
@@ -870,9 +1078,14 @@ void runNavigationTick() {
     }
     snapshot.clock_hhmm = clockLabel;
     const uint32_t renderStarted = micros();
-    panel->setBrightness(static_cast<uint8_t>(state.brightness_pct * 255 / 100));
+    panel->setBrightness(state.state == core::SystemState::POWER_OFF
+        ? 0 : static_cast<uint8_t>(state.brightness_pct * 255 / 100));
     renderScreen(snapshot);
-    panel->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
+    for (int y = 0; y < kHeight; y += kFlushRows) {
+        const int rows = std::min(kFlushRows, kHeight - y);
+        panel->draw16bitRGBBitmap(0, y, framebuffer + y * kWidth, kWidth, rows);
+        pollTouchAndSerial();
+    }
     if (runActive) taskMetrics[RENDER_TASK].add(micros() - renderStarted);
     if (state.state == core::SystemState::NAV_RECORDING &&
         currentPage == "MAP" && uncoveredPixels)
@@ -897,6 +1110,7 @@ void connectWifi() {
 void setup() {
     Serial.begin(115200);
     Serial.setTxTimeoutMs(0);
+    pinMode(kBootButtonPin, INPUT_PULLUP);
     Serial.println("[BOOT] Navigation core + map renderer");
     if (!initializeDisplay()) {
         reportBootError("display initialization failed");
@@ -979,15 +1193,17 @@ void loop() {
     if (now - lastStatusMs >= 5000) {
         lastStatusMs = now;
         Serial.printf("[STATUS] wifi=%d state=%s zoom=%d orientation=%s pan=%d "
-                      "gps_rejected=%lu cache_hits=%llu cache_misses=%llu "
+                      "gps_rejected=%lu touch_gap_max_ms=%lu cache_hits=%llu cache_misses=%llu "
                       "evictions=%llu uncovered=%lu\n",
             WiFi.status() == WL_CONNECTED, core::system_state_name(state.state),
             state.zoom_level, core::map_orientation_name(state.map_orientation),
             state.pan_active, static_cast<unsigned long>(rejectedGps),
+            static_cast<unsigned long>(maxTouchGapMs),
             static_cast<unsigned long long>(tileCache.hits),
             static_cast<unsigned long long>(tileCache.misses),
             static_cast<unsigned long long>(tileCache.evictions),
             static_cast<unsigned long>(uncoveredPixels));
+        maxTouchGapMs = 0;
     }
     delay(1);
 }

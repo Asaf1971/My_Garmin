@@ -16,6 +16,9 @@ enum class SettingKey { BRIGHTNESS, ZOOM, MAP_ORIENTATION };
 constexpr int kZoomMinLevel = 11;
 constexpr int kZoomMaxLevel = 16;
 constexpr int kZoomDefaultLevel = 14;
+inline constexpr std::array<double, 6> kZoomWidthsM{{
+    24000.0, 12000.0, 5000.0, 2500.0, 600.0, 150.0
+}};
 using TileKey = std::tuple<int, int, int>;
 
 inline const char* gps_status_name(NavGpsStatus value) {

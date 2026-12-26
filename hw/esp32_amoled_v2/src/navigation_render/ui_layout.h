@@ -91,7 +91,11 @@ inline TapResult handleTap(core::NavigationStateMachine& state, std::string& sel
         // INTENTIONAL_NO_OP until the settings interaction is specified.
         return TapResult::SETTINGS_NO_OP;
     } else if (page == "MAP" && action == Action::RECENTER) {
-        return state.handle_event("RECENTER") ? TapResult::HANDLED : TapResult::REJECTED;
+        if (state.pan_active)
+            return state.handle_event("RECENTER") ? TapResult::HANDLED : TapResult::REJECTED;
+        const auto orientation = state.map_orientation == core::MapOrientation::HEAD_UP
+            ? core::MapOrientation::NORTH_UP : core::MapOrientation::HEAD_UP;
+        return state.set_map_orientation(orientation) ? TapResult::HANDLED : TapResult::REJECTED;
     } else if (page == "MAP" && action == Action::RECORDING) {
         return state.handle_event("CYCLE_RECORDING") ? TapResult::HANDLED : TapResult::REJECTED;
     } else if (page == "MAP" && (action == Action::ZOOM_IN || action == Action::ZOOM_OUT)) {

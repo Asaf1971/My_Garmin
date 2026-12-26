@@ -41,18 +41,21 @@ bool NavigationStateMachine::transition_to(SystemState target, const std::string
             allowed = target == SystemState::MAIN_MENU || target == SystemState::ERROR; break;
         case SystemState::MAIN_MENU:
             allowed = target == SystemState::NAV_RECORDING || target == SystemState::SETTINGS ||
-                      target == SystemState::FIRMWARE_UPDATE || target == SystemState::ERROR; break;
+                      target == SystemState::FIRMWARE_UPDATE || target == SystemState::ERROR ||
+                      target == SystemState::POWER_OFF; break;
         case SystemState::NAV_RECORDING:
             allowed = target == SystemState::MAIN_MENU || target == SystemState::SETTINGS ||
                       target == SystemState::ERROR || target == SystemState::POWER_OFF; break;
         case SystemState::SETTINGS:
             allowed = target == SystemState::MAIN_MENU || target == SystemState::NAV_RECORDING ||
-                      target == SystemState::FIRMWARE_UPDATE || target == SystemState::ERROR; break;
+                      target == SystemState::FIRMWARE_UPDATE || target == SystemState::ERROR ||
+                      target == SystemState::POWER_OFF; break;
         case SystemState::FIRMWARE_UPDATE:
             allowed = target == SystemState::POWER_ON || target == SystemState::MAIN_MENU ||
                       target == SystemState::ERROR; break;
         case SystemState::ERROR:
-            allowed = target == SystemState::MAIN_MENU || target == SystemState::POWER_ON; break;
+            allowed = target == SystemState::MAIN_MENU || target == SystemState::POWER_ON ||
+                      target == SystemState::POWER_OFF; break;
         case SystemState::POWER_OFF:
             allowed = target == SystemState::POWER_ON; break;
     }
@@ -63,6 +66,7 @@ bool NavigationStateMachine::transition_to(SystemState target, const std::string
         nav_substate_before_menu_ = nav_substate;
     prev_state = state;
     state = target;
+    if (target == SystemState::POWER_ON) boot_elapsed_sec = 0.0;
     if (target == SystemState::MAIN_MENU || target == SystemState::POWER_OFF) {
         pan_active = false;
         pan_offset_px = {{0.0, 0.0}};
@@ -142,6 +146,16 @@ bool NavigationStateMachine::handle_event(const std::string& event_type, const s
 bool NavigationStateMachine::set_zoom_level(int zoom) {
     if (state != SystemState::NAV_RECORDING ||
         zoom < kZoomMinLevel || zoom > kZoomMaxLevel) return false;
+    if (zoom != zoom_level && pan_active) {
+        const double ratio = kZoomWidthsM[zoom_level - kZoomMinLevel] /
+                             kZoomWidthsM[zoom - kZoomMinLevel];
+        const double pan_x = pan_offset_px[0] * ratio;
+        const double pan_y = pan_offset_px[1] * ratio;
+        if (!std::isfinite(pan_x) || !std::isfinite(pan_y) ||
+            std::abs(pan_x) > 1e7 || std::abs(pan_y) > 1e7) return false;
+        pan_offset_px = {{pan_x, pan_y}};
+        pan_active = std::hypot(pan_x, pan_y) >= 1.0;
+    }
     zoom_level = zoom;
     return true;
 }

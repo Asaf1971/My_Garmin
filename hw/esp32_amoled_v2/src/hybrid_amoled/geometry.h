@@ -68,14 +68,13 @@ inline TilePosition resolveTile(const core::TileKey& key, const core::TileKey& c
 }
 
 inline Geometry geometry(const core::RenderSnapshot& snapshot) {
-    constexpr double widths[] = {24000, 12000, 5000, 2500, 600, 150};
     const double heading = snapshot.map_orientation == "HEAD_UP" ? snapshot.heading_deg * kPi / 180 : 0;
     const double cosine = std::cos(heading), sine = std::sin(heading);
     const double panX = snapshot.pan_active ? snapshot.pan_offset_px[0] : 0;
     const double panY = snapshot.pan_active ? snapshot.pan_offset_px[1] : 0;
     const double rotatedPanX = panX * cosine + panY * sine;
     const double rotatedPanY = -panX * sine + panY * cosine;
-    const double ppm = kWidth / widths[snapshot.zoom - 11];
+    const double ppm = kWidth / core::kZoomWidthsM[snapshot.zoom - 11];
     const double latitude = snapshot.lat + rotatedPanY / ppm / 111320.0;
     const double lonFactor = 111320.0 * std::cos(snapshot.lat * kPi / 180);
     const double longitude = std::abs(lonFactor) > 1e-9 ?

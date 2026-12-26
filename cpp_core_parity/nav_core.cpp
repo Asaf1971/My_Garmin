@@ -11,7 +11,6 @@ namespace {
 const double kEarthRadiusM = 6371000.0;
 const double kPi = 3.14159265358979323846;
 const double kBoundaryEps = 1e-9;
-const double kZoomWidths[] = {24000.0, 12000.0, 5000.0, 2500.0, 600.0, 150.0};
 const double kTileSizes[] = {16000.0, 8000.0, 4000.0, 2000.0, 500.0, 150.0};
 
 double wrap_degrees(double value) {
@@ -112,9 +111,10 @@ void RAMTileCache::update_tiles(const std::vector<std::tuple<int, int, int>>& wa
     has_signature_ = true;
 }
 
-NavigationEngine::NavigationEngine(double last_lat, double last_lon, bool has_last_known)
+NavigationEngine::NavigationEngine(double last_lat, double last_lon, bool has_last_known,
+                                   bool extrapolate_without_gps)
     : origin_lat_(last_lat), origin_lon_(last_lon), lat_(last_lat), lon_(last_lon),
-      has_fix_ever_(has_last_known) {
+      has_fix_ever_(has_last_known), extrapolate_without_gps_(extrapolate_without_gps) {
     gps_status = has_last_known ? NavGpsStatus::IMU : NavGpsStatus::NAV_FAIL;
     pos_uncertainty_m_ = has_last_known ? 5.0 : 25.0;
     last_solution = {lat_, lon_, 0.0, 0.0, 0.0, 0.0, gps_status,
@@ -184,7 +184,7 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
         gps_lost_sec += valid_tick.dt_sec;
         gps_status = gps_lost_sec <= 300.0 ? NavGpsStatus::IMU : NavGpsStatus::NAV_FAIL;
         double speed_mps = std::max(0.0, speed_kmh_ / 3.6);
-        if (speed_mps > 0.0 && has_fix_ever_) {
+        if (extrapolate_without_gps_ && speed_mps > 0.0 && has_fix_ever_) {
             double step_dist = speed_mps * valid_tick.dt_sec;
             double rad = heading_deg_ * kPi / 180.0;
             double east = std::sin(rad) * step_dist;
@@ -192,7 +192,7 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
             auto moved = meters_to_latlon(lat_, lon_, east, north);
             lat_ = moved.first; lon_ = moved.second;
             distance_km_ += step_dist / 1000.0;
-        } else {
+        } else if (speed_mps == 0.0) {
             speed_kmh_ = 0.0;
         }
         double drift = gps_status == NavGpsStatus::IMU ? 0.35 : 1.2;
@@ -222,7 +222,7 @@ std::vector<std::tuple<int, int, int>> NavigationEngine::update_tiles(
         pan_y = pan_x * std::sin(rad) + pan_y * std::cos(rad);
         pan_x = rotated_x;
     }
-    double px_per_m = viewport_width / kZoomWidths[zidx];
+    double px_per_m = viewport_width / kZoomWidthsM[zidx];
     auto look = meters_to_latlon(lat_, lon_, -pan_x / px_per_m, pan_y / px_per_m);
     double meters_per_deg_lat = 111320.0;
     double meters_per_deg_lon = 111320.0 * std::cos((origin_lat_ + look.first) * 0.5 * kPi / 180.0);

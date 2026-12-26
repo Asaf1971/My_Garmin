@@ -4,6 +4,8 @@ import time
 import math
 from typing import Optional, Dict, Any
 
+NMEA_PAIR_WINDOW_SECONDS = 0.4
+
 
 def _nmea_to_decimal_deg(raw_val: str, hemi: str) -> Optional[float]:
     """
@@ -96,6 +98,11 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
             "bearing_deg": bearing_deg,
             "ele": None,
             "timestamp": time.time(),
+            "nmea_time": parts[1],
+            "has_rmc": True,
+            "has_gga": False,
+            "last_raw": line,
+            "sentence_count": 1,
         }
 
     elif msg_type == "GGA":
@@ -125,9 +132,49 @@ def parse_nmea_sentence(sentence: str) -> Optional[Dict[str, Any]]:
             "bearing_deg": None,
             "ele": ele,
             "timestamp": time.time(),
+            "nmea_time": parts[1],
+            "has_rmc": False,
+            "has_gga": True,
+            "last_raw": line,
+            "sentence_count": 1,
         }
 
     return None
+
+
+def parse_nmea_datagram(data: str) -> list[Dict[str, Any]]:
+    """Parse and merge RMC/GGA lines into one result per UTC fix timestamp."""
+    fixes: dict[str, Dict[str, Any]] = {}
+    for line_number, raw_line in enumerate(data.splitlines()):
+        parsed = parse_nmea_sentence(raw_line)
+        if not parsed:
+            continue
+        nmea_time = parsed["nmea_time"]
+        key = nmea_time if nmea_time else f"line:{line_number}"
+        fix = fixes.get(key)
+        if fix is None:
+            fix = dict(parsed)
+            fix["has_rmc"] = False
+            fix["has_gga"] = False
+            fix["sentence_count"] = 0
+            fixes[key] = fix
+
+        if parsed["has_rmc"]:
+            fix.update(
+                lat=parsed["lat"],
+                lon=parsed["lon"],
+                speed_mps=parsed["speed_mps"],
+                bearing_deg=parsed["bearing_deg"],
+                has_rmc=True,
+            )
+        if parsed["has_gga"]:
+            if not fix["has_rmc"]:
+                fix.update(lat=parsed["lat"], lon=parsed["lon"])
+            fix.update(ele=parsed["ele"], has_gga=True)
+        fix["sentence_count"] += 1
+        fix["last_raw"] = parsed["last_raw"]
+
+    return list(fixes.values())
 
 
 class LiveGpsUdpReceiver:
@@ -156,6 +203,9 @@ class LiveGpsUdpReceiver:
         self._last_bearing: float = 0.0
         self._last_speed: float = 0.0
         self._last_ele: float = 0.0
+        self._has_altitude = False
+        self._pending_fix: Optional[Dict[str, Any]] = None
+        self._pending_fix_since = 0.0
 
     def start(self):
         if self._running:
@@ -170,6 +220,7 @@ class LiveGpsUdpReceiver:
         print(f"[GPS-UDP] Listening on {self.host}:{self.port} (NMEA)")
 
     def stop(self):
+        self._flush_pending(force=True)
         self._running = False
         if self._sock:
             try:
@@ -190,67 +241,130 @@ class LiveGpsUdpReceiver:
     def _listen_loop(self):
         while self._running and self._sock:
             try:
-                data, _addr = self._sock.recvfrom(2048)
+                data, _ = self._sock.recvfrom(2048)
             except socket.timeout:
+                self._flush_pending()
                 continue
             except OSError:
                 break
+            self._process_datagram(data)
 
-            text = data.decode("utf-8", errors="ignore")
-            with self._lock:
-                self.packets_received += 1
+    def _process_datagram(self, data: bytes | str):
+        text = data.decode("utf-8", errors="ignore") if isinstance(data, bytes) else data
+        fixes = parse_nmea_datagram(text)
+        with self._lock:
+            self.packets_received += 1
+            self.valid_sentences += sum(fix["sentence_count"] for fix in fixes)
+            if fixes:
+                self.last_raw_line = fixes[-1]["last_raw"]
 
-            for raw_line in text.splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                parsed = parse_nmea_sentence(line)
-                if not parsed:
-                    continue
+        for parsed in fixes:
+            self._queue_fix(parsed)
 
-                now = parsed["timestamp"]
-                lat = parsed["lat"]
-                lon = parsed["lon"]
+    def _merge_fixes(self, first: Dict[str, Any], second: Dict[str, Any]) -> Dict[str, Any]:
+        merged = dict(first)
+        if second["has_rmc"]:
+            merged.update(
+                lat=second["lat"],
+                lon=second["lon"],
+                speed_mps=second["speed_mps"],
+                bearing_deg=second["bearing_deg"],
+                has_rmc=True,
+            )
+        if second["has_gga"]:
+            if not merged["has_rmc"]:
+                merged.update(lat=second["lat"], lon=second["lon"])
+            merged.update(ele=second["ele"], has_gga=True)
+        merged["sentence_count"] += second["sentence_count"]
+        merged["last_raw"] = second["last_raw"]
+        return merged
 
-                with self._lock:
-                    self.valid_sentences += 1
-                    self.last_raw_line = line
-                    self.last_fix_time = now
+    def _queue_fix(self, parsed: Dict[str, Any]):
+        monotonic_now = time.monotonic()
+        ready: list[Dict[str, Any]] = []
+        with self._lock:
+            pending = self._pending_fix
+            same_time = (
+                pending is not None
+                and parsed["nmea_time"]
+                and parsed["nmea_time"] == pending["nmea_time"]
+                and monotonic_now - self._pending_fix_since <= NMEA_PAIR_WINDOW_SECONDS
+            )
+            if same_time:
+                merged = self._merge_fixes(pending, parsed)
+                if merged["has_rmc"] and merged["has_gga"]:
+                    ready.append(merged)
+                    self._pending_fix = None
+                else:
+                    self._pending_fix = merged
+            else:
+                if pending is not None:
+                    ready.append(pending)
+                    self._pending_fix = None
+                if parsed["has_rmc"] and parsed["has_gga"]:
+                    ready.append(parsed)
+                else:
+                    self._pending_fix = parsed
+                    self._pending_fix_since = monotonic_now
 
-                    if parsed["ele"] is not None:
-                        self._last_ele = parsed["ele"]
+        for fix in ready:
+            self._accept_fix(fix)
 
-                    if parsed["speed_mps"] is not None:
-                        self._last_speed = parsed["speed_mps"]
-                    elif self._prev_lat is not None and (now - self._prev_time) > 0.2:
-                        dlat = (lat - self._prev_lat) * 111320.0
-                        dlon = (lon - self._prev_lon) * 111320.0 * math.cos(math.radians(lat))
-                        dist = math.hypot(dlat, dlon)
-                        self._last_speed = dist / (now - self._prev_time)
+    def _flush_pending(self, force: bool = False):
+        with self._lock:
+            pending = self._pending_fix
+            if pending is None or (
+                not force
+                and time.monotonic() - self._pending_fix_since < NMEA_PAIR_WINDOW_SECONDS
+            ):
+                return
+            self._pending_fix = None
+        self._accept_fix(pending)
 
-                    if parsed["bearing_deg"] is not None:
-                        self._last_bearing = parsed["bearing_deg"]
-                    elif self._prev_lat is not None:
-                        dlat = (lat - self._prev_lat) * 111320.0
-                        dlon = (lon - self._prev_lon) * 111320.0 * math.cos(math.radians(lat))
-                        if math.hypot(dlat, dlon) >= 1.5:
-                            self._last_bearing = self._calc_bearing(self._prev_lat, self._prev_lon, lat, lon)
+    def _accept_fix(self, parsed: Dict[str, Any]):
+        now = time.time()
+        lat = parsed["lat"]
+        lon = parsed["lon"]
 
-                    self._prev_lat = lat
-                    self._prev_lon = lon
-                    self._prev_time = now
-                    self.sample_seq += 1
+        with self._lock:
+            self.last_fix_time = now
+            if parsed["has_gga"]:
+                self._has_altitude = parsed["ele"] is not None
+                if self._has_altitude:
+                    self._last_ele = parsed["ele"]
 
-                    self.latest_point = {
-                        "lat": lat,
-                        "lon": lon,
-                        "ele": self._last_ele,
-                        "time": now,
-                        "speed_mps": self._last_speed,
-                        "bearing_deg": self._last_bearing,
-                    }
+            if parsed["speed_mps"] is not None:
+                self._last_speed = parsed["speed_mps"]
+            elif self._prev_lat is not None and (now - self._prev_time) > 0.2:
+                dlat = (lat - self._prev_lat) * 111320.0
+                dlon = (lon - self._prev_lon) * 111320.0 * math.cos(math.radians(lat))
+                self._last_speed = math.hypot(dlat, dlon) / (now - self._prev_time)
+
+            if parsed["bearing_deg"] is not None:
+                self._last_bearing = parsed["bearing_deg"]
+            elif self._prev_lat is not None:
+                dlat = (lat - self._prev_lat) * 111320.0
+                dlon = (lon - self._prev_lon) * 111320.0 * math.cos(math.radians(lat))
+                if math.hypot(dlat, dlon) >= 1.5:
+                    self._last_bearing = self._calc_bearing(self._prev_lat, self._prev_lon, lat, lon)
+
+            self._prev_lat = lat
+            self._prev_lon = lon
+            self._prev_time = now
+            self.sample_seq += 1
+            self.latest_point = {
+                "lat": lat,
+                "lon": lon,
+                "ele": self._last_ele if self._has_altitude else None,
+                "has_altitude": self._has_altitude,
+                "time": now,
+                "speed_mps": self._last_speed,
+                "bearing_deg": self._last_bearing,
+                "has_rmc": parsed["has_rmc"],
+            }
 
     def get_snapshot(self):
+        self._flush_pending()
         with self._lock:
             age = (time.time() - self.last_fix_time) if self.last_fix_time > 0 else 9999.0
             return {

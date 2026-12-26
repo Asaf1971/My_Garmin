@@ -1,33 +1,165 @@
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from amoled_Pysim.comm_and_io import GpsSample
-from amoled_Pysim.gps_udp_receiver import parse_nmea_sentence
-from amoled_Pysim.track_gps_udp import format_rmc
+from amoled_Pysim.comm_and_io import GpsSample, load_track_points
+from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_sentence
+from amoled_Pysim.track_gps_udp import _sample_when, format_gga, format_rmc
 
 
 class TrackGpsUdpTests(unittest.TestCase):
-    def test_rmc_contains_only_gps_fields_and_round_trips(self):
+    def test_rmc_and_gga_share_utc_time_and_gga_carries_altitude(self):
         sample = GpsSample(
             source="GPX", seq=1, timestamp_sec=0.5,
             lat=-32.750578, lon=35.243729, alt_m=13.0,
             speed_mps=2.5, bearing_deg=91.0,
         )
-        sentence = format_rmc(
-            sample, datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        when = datetime(2026, 12, 20, 12, 34, 56, 987654, tzinfo=timezone.utc)
+        rmc = format_rmc(sample, when).decode("ascii").strip()
+        gga = format_gga(sample, when).decode("ascii").strip()
+        parsed_rmc = parse_nmea_sentence(rmc)
+        parsed_gga = parse_nmea_sentence(gga)
+
+        self.assertTrue(rmc.endswith(f"*{self._checksum(rmc)}"))
+        self.assertTrue(gga.endswith(f"*{self._checksum(gga)}"))
+        self.assertEqual(rmc.split("*", 1)[0].split(",")[0], "$GPRMC")
+        self.assertEqual(gga.split("*", 1)[0].split(",")[0], "$GPGGA")
+        self.assertEqual(parsed_rmc["nmea_time"], parsed_gga["nmea_time"])
+        self.assertAlmostEqual(parsed_rmc["lat"], sample.lat, places=5)
+        self.assertAlmostEqual(parsed_rmc["lon"], sample.lon, places=5)
+        self.assertAlmostEqual(parsed_rmc["speed_mps"], sample.speed_mps, places=3)
+        self.assertAlmostEqual(parsed_rmc["bearing_deg"], sample.bearing_deg)
+        self.assertEqual(parsed_gga["ele"], sample.alt_m)
+        gga_fields = gga.split("*", 1)[0].split(",")
+        self.assertEqual(gga_fields[6:9], ["1", "08", "0.9"])
+        self.assertEqual(gga_fields[9], "13.0")
+        self.assertEqual(gga_fields[10:13], ["M", "0.0", "M"])
+
+    def test_missing_elevation_and_invalid_fix_are_encoded_without_fake_values(self):
+        sample = GpsSample(
+            source="GPX", seq=1, timestamp_sec=1.0, lat=32.75, lon=35.24,
+            alt_m=0.0,
+        )
+        when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        gga = format_gga(sample, when, altitude_available=False).decode("ascii").strip()
+        gga_fields = gga.split("*", 1)[0].split(",")
+        self.assertEqual(gga_fields[6], "1")
+        self.assertEqual(gga_fields[9], "")
+
+        invalid_sample = GpsSample(
+            source="GPX", seq=1, timestamp_sec=1.0, lat=32.75, lon=35.24,
+            alt_m=0.0, valid=False,
+        )
+        rmc = format_rmc(invalid_sample, when).decode("ascii").strip()
+        invalid_gga = format_gga(invalid_sample, when, altitude_available=False).decode("ascii").strip()
+
+        self.assertEqual(rmc.split("*", 1)[0].split(",")[2], "V")
+        self.assertEqual(invalid_gga.split("*", 1)[0].split(",")[6], "0")
+        self.assertIsNone(parse_nmea_sentence(rmc))
+        self.assertIsNone(parse_nmea_sentence(invalid_gga))
+        nan_altitude = GpsSample(
+            source="GPX", seq=1, timestamp_sec=1.0, lat=32.75, lon=35.24,
+            alt_m=float("nan"),
+        )
+        nan_gga = format_gga(nan_altitude, when).decode("ascii").strip()
+        self.assertEqual(nan_gga.split("*", 1)[0].split(",")[9], "")
+
+    def test_receiver_merges_bundled_or_separate_sentences_once_per_fix(self):
+        sample = GpsSample(
+            source="GPX", seq=1, timestamp_sec=0.5, lat=32.75, lon=35.24,
+            alt_m=100.0, speed_mps=2.5, bearing_deg=91.0,
+        )
+        when = datetime(2026, 12, 20, 12, 34, 56, 500000, tzinfo=timezone.utc)
+        rmc = format_rmc(sample, when)
+        gga = format_gga(sample, when)
+
+        bundled = LiveGpsUdpReceiver()
+        bundled._process_datagram(rmc + gga)
+        bundled_snapshot = bundled.get_snapshot()
+        self.assertEqual(bundled_snapshot["seq"], 1)
+        self.assertEqual(bundled_snapshot["sentences"], 2)
+        self.assertAlmostEqual(bundled_snapshot["point"]["ele"], 100.0)
+        self.assertAlmostEqual(bundled_snapshot["point"]["speed_mps"], 2.5, places=3)
+
+        separate = LiveGpsUdpReceiver()
+        separate._process_datagram(rmc)
+        self.assertIsNone(separate.get_snapshot()["point"])
+        separate._process_datagram(gga)
+        separate_snapshot = separate.get_snapshot()
+        self.assertEqual(separate_snapshot["seq"], 1)
+        self.assertAlmostEqual(separate_snapshot["point"]["ele"], 100.0)
+        self.assertAlmostEqual(separate_snapshot["point"]["speed_mps"], 2.5, places=3)
+
+        reverse = LiveGpsUdpReceiver()
+        reverse._process_datagram(gga + rmc)
+        reverse_snapshot = reverse.get_snapshot()
+        self.assertEqual(reverse_snapshot["seq"], 1)
+        self.assertAlmostEqual(reverse_snapshot["point"]["ele"], 100.0)
+        self.assertAlmostEqual(reverse_snapshot["point"]["speed_mps"], 2.5, places=3)
+
+        rmc_only = LiveGpsUdpReceiver()
+        rmc_only._process_datagram(rmc)
+        rmc_only._flush_pending(force=True)
+        self.assertEqual(rmc_only.get_snapshot()["seq"], 1)
+
+    def test_timestamp_uses_gpx_time_or_sample_elapsed_time(self):
+        sample = GpsSample(source="GPX", seq=1, timestamp_sec=3.0, lat=0.0, lon=0.0)
+        fallback = datetime(2026, 12, 20, tzinfo=timezone.utc)
+        gpx_time = datetime(2026, 12, 19, 10, tzinfo=timezone.utc)
+
+        self.assertEqual(_sample_when({"time": gpx_time}, sample, fallback), gpx_time)
+        self.assertEqual(
+            _sample_when({"time": None}, sample, fallback),
+            fallback + timedelta(seconds=3.0),
+        )
+
+    def test_gpx_loader_preserves_missing_altitude_for_gga(self):
+        gpx = """<?xml version="1.0"?>
+<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><trkseg>
+    <trkpt lat="32.75" lon="35.24"><time>2026-12-20T12:34:56Z</time></trkpt>
+  </trkseg></trk>
+</gpx>"""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "no-elevation.gpx"
+            path.write_text(gpx, encoding="utf-8")
+            point = load_track_points(path)[0]
+
+        sample = GpsSample(
+            source="GPX", seq=1, timestamp_sec=0.0, lat=point["lat"], lon=point["lon"],
+            alt_m=point["ele"],
+        )
+        gga = format_gga(
+            sample,
+            point["time"],
+            altitude_available=point["has_altitude"],
         ).decode("ascii").strip()
-        parsed = parse_nmea_sentence(sentence)
-        self.assertEqual(sentence.split("*", 1)[0].split(",")[0], "$GPRMC")
-        self.assertAlmostEqual(parsed["lat"], sample.lat, places=5)
-        self.assertAlmostEqual(parsed["lon"], sample.lon, places=5)
-        self.assertAlmostEqual(parsed["speed_mps"], sample.speed_mps, places=3)
-        self.assertAlmostEqual(parsed["bearing_deg"], sample.bearing_deg)
-        self.assertIsNone(parsed["ele"])
+        self.assertFalse(point["has_altitude"])
+        self.assertEqual(gga.split("*", 1)[0].split(",")[9], "")
 
     def test_rmc_rejects_out_of_range_coordinates(self):
         sample = GpsSample(source="GPX", seq=1, timestamp_sec=0, lat=91, lon=0)
         with self.assertRaises(ValueError):
             format_rmc(sample)
+
+    def test_rmc_rejects_invalid_speed_and_bearing(self):
+        with self.assertRaises(ValueError):
+            format_rmc(GpsSample(
+                source="GPX", seq=1, timestamp_sec=0, lat=0, lon=0, speed_mps=-1,
+            ))
+        with self.assertRaises(ValueError):
+            format_rmc(GpsSample(
+                source="GPX", seq=1, timestamp_sec=0, lat=0, lon=0, bearing_deg=float("nan"),
+            ))
+
+    @staticmethod
+    def _checksum(sentence: str) -> str:
+        body = sentence[1:sentence.index("*")]
+        checksum = 0
+        for character in body:
+            checksum ^= ord(character)
+        return f"{checksum:02X}"
 
 
 if __name__ == "__main__":

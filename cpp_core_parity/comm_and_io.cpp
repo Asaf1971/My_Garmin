@@ -677,14 +677,41 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
             std::istringstream lines(datagram);
             std::string line, line_error;
             bool accepted = false;
+            bool have_rmc = false;
+            GpsSample merged_sample;
             while (std::getline(lines, line)) {
                 UdpIngressResult candidate;
                 if (parse_nmea(line, seq, timestamp_sec, candidate, line_error)) {
-                    result = std::move(candidate);
+                    const auto first = line.find_first_not_of(" \t\r\n");
+                    const auto comma = line.find(',', first);
+                    const std::string sentence_id = line.substr(
+                        first + 1, comma == std::string::npos ? comma : comma - first - 1);
+                    const bool is_rmc = sentence_id.size() >= 3 &&
+                        sentence_id.compare(sentence_id.size() - 3, 3, "RMC") == 0;
+                    const GpsSample& parsed_sample = *candidate.gps_sample;
+                    if (!accepted) merged_sample = parsed_sample;
+                    if (is_rmc) {
+                        merged_sample.lat = parsed_sample.lat;
+                        merged_sample.lon = parsed_sample.lon;
+                        merged_sample.speed_mps = parsed_sample.speed_mps;
+                        merged_sample.bearing_deg = parsed_sample.bearing_deg;
+                        have_rmc = true;
+                    } else {
+                        if (!have_rmc) {
+                            merged_sample.lat = parsed_sample.lat;
+                            merged_sample.lon = parsed_sample.lon;
+                        }
+                        merged_sample.alt_m = parsed_sample.alt_m;
+                    }
                     accepted = true;
                 }
             }
-            if (!accepted) error = line_error.empty() ? "Empty NMEA datagram" : line_error;
+            if (!accepted) {
+                error = line_error.empty() ? "Empty NMEA datagram" : line_error;
+            } else {
+                error.clear();
+                result.gps_sample = merged_sample;
+            }
             return accepted;
         }
     }

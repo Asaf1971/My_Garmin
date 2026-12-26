@@ -85,7 +85,8 @@ the GPX-reader demo, avoiding duplicate entry points.
 The required app sources are:
 
 - `src/navigation_render/main.cpp`
-- `src/navigation_render/rtc_clock.h` and `src/navigation_render/ui_layout.h`
+- `src/navigation_render/rtc_clock.h`, `ui_layout.h`, `button_controls.h`,
+  and `recording_track.h`
 - `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
 - `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
 - `cpp_core_parity/comm_and_io.cpp` and `.h`
@@ -116,8 +117,15 @@ substituting the board IP and using the same port configured in
 .\.venv\Scripts\python.exe amoled_Pysim\track_gps_udp.py --board-ip 192.168.1.198 --port 5005
 ```
 
-The Python sender runs at 2 Hz and sends checksummed GPS-only NMEA RMC
-datagrams; there are no navigation snapshots or tile IDs on this UDP path.
+The Python sender runs at 2 Hz and sends one UDP datagram per fix containing
+checksummed `$GPRMC` and `$GPGGA` sentences with a shared UTC timestamp. RMC
+provides position, speed and bearing; GGA provides fix quality and GPX altitude.
+The hardware parser merges both lines into one GPS sample, preserving RMC speed
+and bearing alongside GGA altitude. Use `--sentences rmc` or `--sentences gga`
+to select one sentence, `--loop` to repeat the track, and `--steps` to cap the
+number of transmitted fixes. GGA defaults to 8 satellites, 0.9 HDOP and 0.0 m
+geoid separation; `--satellites`, `--hdop` and `--geoid-separation` override
+those values. There are no navigation snapshots or tile IDs on this UDP path.
 Firmware derives its frame render set from the current view, capped at 16
 tiles, and holds decoded tiles in its 32-tile PSRAM LRU. SD tiles may be
 256x256 PNG or 131,072-byte little-endian RGB565 BIN files under
@@ -128,7 +136,37 @@ map; the brightness card's `-` and `+` change the display level. SETTINGS
 touches are an intentional temporary no-op and do not open a settings screen.
 Drag a finger on the map to pan, swipe down to view stats and up to return to
 the map, or tap the page indicators. Tap the recording control to cycle
-record/pause and hold it for one second to stop recording.
+record/pause and hold it for one second to stop recording. The center control
+recenters a panned map; otherwise it toggles head-up/north-up.
+Zooming while panned keeps the same geographic point at the map center.
+Without new GPS fixes, the standalone renderer holds the last GPS position
+and distance rather than extrapolating; it retains the last reported speed.
+The existing GPS-loss indicator may still show `IMU`, but no IMU is connected.
+
+While recording, accepted GPS fixes form a green trail buffered in PSRAM; no
+track file is written to the SD card during the session. On stop, the complete
+track is exported as a Strava-compatible GPX 1.1 file at
+`/recordings/track-NNNNNN.gpx`. Paused fixes are omitted; the trail connects
+the last pre-pause point to the first resumed point. Stopping clears the
+displayed trail but keeps the GPX file. Files contain latitude and longitude
+only; the GPS ingress does not preserve an absolute timestamp or distinguish
+missing altitude. The serial log reports buffering, save completion and
+errors; a storage or PSRAM error stops the recording and displays `GPX ERROR`
+on the map. Incomplete files are removed after write failures when possible.
+
+The BOOT button is the top control and PWR is the bottom control. On the map,
+a short BOOT press starts, pauses, or resumes recording; hold it for one
+second to stop. A short PWR press cycles menu selections, a 1.5-second hold
+switches between navigation and menu, and a 4-second hold enters or wakes
+from software power-off. PWR also has an independent hardware power function,
+so a sufficiently long hold may physically shut down the board. The firmware
+uses GPIO0 and AXP2101 power-key edge events; verify both buttons on the actual
+board. The settings screen remains incomplete.
+
+Touch is polled at a nominal 10 ms interval, including during map rendering
+and between display-transfer strips. The periodic serial status includes
+`touch_gap_max_ms`, the largest observed interval between touch polls in that
+status period; blocking hardware operations can make it longer than 10 ms.
 
 The PCF85063 RTC at I2C address `0x51` supplies the top-bar clock on the boot,
 menu, stats and map screens. An unavailable, stopped or invalid RTC shows
@@ -150,7 +188,7 @@ hardware behaviors.
 The on-device controls use the Python baseline's principal bounds, but the
 display uses simplified GFX icons and fonts rather than its antialiased PIL
 sprites. Battery/charger still use snapshot defaults, elevation has no
-hardware source, and the full Python button, overlay and settings interaction
+hardware source, and the full Python overlay and settings interaction
 is not implemented. The hybrid snapshot receiver remains map-only and does
 not use the standalone application's RTC/screen renderer. Physical layout,
 RTC wiring and gesture timing still require board verification.

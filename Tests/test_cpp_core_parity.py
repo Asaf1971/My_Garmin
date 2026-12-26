@@ -1,14 +1,41 @@
 import io
 import json
 import subprocess
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cpp_core_parity import compare_core, compare_tiles
+from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_hardware_holds_position_and_zoom_preserves_panned_map_center(self):
+        requests = [
+            "GPS_HOLD",
+            "ZOOM_UI",
+            "ZOOM_ANCHOR|14|15|NORTH_UP|80|-60|0",
+            "ZOOM_ANCHOR|15|14|HEAD_UP|80|-60|73",
+            "ZOOM_ANCHOR|11|16|HEAD_UP|45|30|315",
+            "ZOOM_ANCHOR|16|16|NORTH_UP|80|-60|0",
+        ]
+        with tempfile.TemporaryDirectory(prefix="navigation_render_test_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            result = subprocess.run(
+                [str(exe)], input="\n".join(requests) + "\n", text=True,
+                capture_output=True, check=True,
+            )
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0], "1|1|1|1")
+        self.assertEqual(lines[1], "1|1|1|1")
+        for line in lines[2:]:
+            values = line.split("|")
+            self.assertEqual(values[0], "1")
+            self.assertEqual(values[2], "1")
+            self.assertAlmostEqual(float(values[5]), float(values[7]), places=12)
+            self.assertAlmostEqual(float(values[6]), float(values[8]), places=12)
+
     def test_tile_parity_handles_pan_orientation_cache_hits_and_zoom(self):
         try:
             exe = compare_core.find_executable(None)

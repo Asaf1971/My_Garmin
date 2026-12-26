@@ -1423,6 +1423,7 @@ class GpxTrackLoader:
                 "lat": point.latitude,
                 "lon": point.longitude,
                 "ele": point.elevation if point.elevation is not None else 0.0,
+                "has_altitude": point.elevation is not None,
                 "time": point.time,
                 "speed_mps": speed_mps,
                 "bearing_deg": bearing_deg,

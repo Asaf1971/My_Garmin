@@ -18,6 +18,7 @@ import math
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,6 +45,8 @@ HARNESS = r"""
 #include "tile_cache.h"
 #include "rtc_clock.h"
 #include "ui_layout.h"
+#include "button_controls.h"
+#include "recording_track.h"
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
@@ -52,6 +55,17 @@ HARNESS = r"""
 #include <vector>
 using namespace core;
 double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
+void* noMemory(void*, size_t) { return nullptr; }
+bool syncOk(int) { return true; }
+bool syncFailure(int) { return false; }
+int duplicateFile(std::FILE* file) {
+    if (!file) return -1;
+#ifdef _WIN32
+    return _dup(_fileno(file));
+#else
+    return dup(fileno(file));
+#endif
+}
 int main() {
     std::cout << std::setprecision(17);
     std::string line;
@@ -60,7 +74,72 @@ int main() {
         std::vector<std::string> p;
         std::string s;
         while (std::getline(input, s, '|')) p.push_back(s);
-        if (p[0] == "RTC") {
+        if (p[0] == "ZOOM_ANCHOR") {
+            NavigationStateMachine fsm;
+            fsm.update(1);
+            fsm.transition_to(SystemState::NAV_RECORDING);
+            fsm.set_zoom_level(std::stoi(p[1]));
+            fsm.set_map_orientation(p[3] == "HEAD_UP" ? MapOrientation::HEAD_UP : MapOrientation::NORTH_UP);
+            fsm.apply_touch_pan(num(p[4]), num(p[5]));
+            RenderSnapshot snap;
+            snap.lat=32.75; snap.lon=35.24; snap.zoom=fsm.zoom_level;
+            snap.map_orientation=p[3]; snap.heading_deg=num(p[6]);
+            snap.pan_active=fsm.pan_active; snap.pan_offset_px=fsm.pan_offset_px;
+            auto before=hybrid_map::geometry(snap);
+            const std::vector<double> zoom{num(p[2])};
+            bool accepted=fsm.handle_event("SET_ZOOM_LEVEL", &zoom);
+            snap.zoom=fsm.zoom_level; snap.pan_active=fsm.pan_active; snap.pan_offset_px=fsm.pan_offset_px;
+            auto after=hybrid_map::geometry(snap);
+            std::cout << accepted << '|' << fsm.zoom_level << '|' << fsm.pan_active
+                      << '|' << fsm.pan_offset_px[0] << '|' << fsm.pan_offset_px[1]
+                      << '|' << before.tileX / (1 << std::stoi(p[1]))
+                      << '|' << before.tileY / (1 << std::stoi(p[1]))
+                      << '|' << after.tileX / (1 << snap.zoom)
+                      << '|' << after.tileY / (1 << snap.zoom);
+        } else if (p[0] == "ZOOM_UI") {
+            NavigationStateMachine fsm;
+            fsm.update(1);
+            fsm.transition_to(SystemState::NAV_RECORDING);
+            std::string selection="NAVIGATION", page="MAP";
+            bool idle=nav_ui::handleTap(fsm,selection,page,320,180)==nav_ui::TapResult::HANDLED &&
+                      !fsm.pan_active && fsm.zoom_level==15;
+            fsm.apply_touch_pan(80,-60);
+            bool touch=nav_ui::handleTap(fsm,selection,page,320,250)==nav_ui::TapResult::HANDLED &&
+                       fsm.zoom_level==14 && fsm.pan_active &&
+                       std::abs(fsm.pan_offset_px[0]-19.2)<1e-9 &&
+                       std::abs(fsm.pan_offset_px[1]+14.4)<1e-9;
+            fsm.recenter_map();
+            fsm.set_zoom_level(16);
+            fsm.apply_touch_pan(0.5,0);
+            bool tiny=fsm.set_zoom_level(11) && !fsm.pan_active;
+            fsm.recenter_map();
+            fsm.apply_touch_pan(1e7,0);
+            bool rejected=!fsm.set_zoom_level(16) && fsm.zoom_level==11 &&
+                          fsm.pan_offset_px[0]==1e7;
+            std::cout << idle << '|' << touch << '|' << tiny << '|' << rejected;
+        } else if (p[0] == "GPS_HOLD") {
+            NavigationEngine engine(32.794, 34.9896, false, false);
+            NavTickInput tick;
+            GpsSample sample;
+            sample.lat=32.75; sample.lon=35.24; sample.speed_mps=10; sample.bearing_deg=90;
+            tick.gps_samples.push_back(sample);
+            auto initial=engine.step(tick);
+            tick.gps_samples.clear();
+            tick.dt_sec=0.25;
+            auto gap=engine.step(tick);
+            tick.dt_sec=301;
+            auto lost=engine.step(tick);
+            sample.lat=32.751; sample.lon=35.241;
+            tick.gps_samples.push_back(sample);
+            auto resumed=engine.step(tick);
+            std::cout << (gap.lat==initial.lat && gap.lon==initial.lon &&
+                          gap.distance_km==initial.distance_km)
+                      << '|' << (lost.lat==initial.lat && lost.lon==initial.lon &&
+                                 lost.distance_km==initial.distance_km)
+                      << '|' << (lost.gps_status==NavGpsStatus::NAV_FAIL)
+                      << '|' << (resumed.lat==sample.lat && resumed.lon==sample.lon &&
+                                 resumed.gps_status==NavGpsStatus::GPS && resumed.distance_km>0.0);
+        } else if (p[0] == "RTC") {
             uint8_t r[7]={0,0,0,0,0,0,0};
             char label[6];
             bool midnight=rtc_clock::decode(r,label)==rtc_clock::Status::OK && std::string(label)=="00:00";
@@ -88,6 +167,151 @@ int main() {
                       << '|' << (navigationAction(54,430)==Action::RECENTER)
                       << '|' << (navigationAction(358,245)==Action::ZOOM_OUT)
                       << '|' << (navigationAction(56,6)==Action::SETTINGS_NO_OP);
+        } else if (p[0] == "GPX_HEX") {
+            std::FILE* file=std::tmpfile();
+            nav_recording::GpxWriter writer(syncOk);
+            if (!file || !writer.begin(duplicateFile(file)) || !writer.append({32.75,35.24}) ||
+                !writer.append({-32.5,-35.5}) || !writer.finish() ||
+                std::fseek(file,0,SEEK_SET)!=0) {
+                std::cout << "ERROR";
+            } else {
+                int ch;
+                while ((ch=std::fgetc(file))!=EOF)
+                    std::cout << std::hex << std::setw(2) << std::setfill('0') << ch;
+                std::cout << std::dec;
+            }
+            writer.close();
+            if (file) std::fclose(file);
+        } else if (p[0] == "TRACK") {
+            using namespace nav_recording;
+            Track path(std::realloc,std::free);
+            bool storage=true;
+            for (int i=0; i<130; ++i) {
+                if (!path.reservePoint()) { storage=false; break; }
+                path.appendReserved({32.75,35.24+i*0.00001});
+            }
+            storage=storage && path.size()==130 && path[0].lat==32.75 &&
+                std::abs(path[129].lon-35.24129)<1e-10;
+            path.clear();
+            bool cleared=path.size()==0 && path.reservePoint();
+            Track failed(noMemory,std::free);
+            bool allocation=!failed.reservePoint() && failed.size()==0;
+            NavigationStateMachine recording;
+            recording.update(1);
+            recording.transition_to(SystemState::NAV_RECORDING);
+            bool idle=!acceptsFix(recording);
+            recording.toggle_record_or_pause();
+            bool active=acceptsFix(recording);
+            recording.toggle_record_or_pause();
+            bool paused=!acceptsFix(recording);
+            recording.toggle_record_or_pause();
+            bool resumed=acceptsFix(recording);
+            recording.transition_to(SystemState::MAIN_MENU);
+            bool menu=!acceptsFix(recording);
+            RenderSnapshot s;
+            s.lat=32.75; s.lon=35.24; s.zoom=14; s.map_orientation="HEAD_UP"; s.heading_deg=90;
+            auto g=hybrid_map::geometry(s);
+            auto rider=hybrid_map::positionOnScreen(s,g);
+            auto track=projectPoint({s.lat,s.lon},s.zoom,g);
+            bool projection=std::abs(rider.x-track.x)<1e-8 && std::abs(rider.y-track.y)<1e-8;
+            auto east=projectPoint({s.lat,s.lon+0.001},s.zoom,g);
+            bool rotation=east.y<track.y;
+            hybrid_map::Point a{-20,100}, b{400,100};
+            bool crossing=clipLine(a,b) && std::abs(a.x)<1e-9 &&
+                std::abs(b.x-367)<1e-9;
+            a={-20,-10}; b={-10,-20};
+            bool outside=!clipLine(a,b);
+            std::FILE* file=std::tmpfile();
+            GpxWriter writer(syncOk);
+            bool gpx=file && writer.begin(duplicateFile(file)) && writer.append({32.75,35.24}) &&
+                writer.append({-32.5,-35.5}) && writer.finish();
+            std::string xml;
+            if (gpx && std::fseek(file,0,SEEK_SET)==0) {
+                char buffer[512];
+                size_t n;
+                while ((n=std::fread(buffer,1,sizeof(buffer),file))!=0) xml.append(buffer,n);
+            }
+            bool contents=xml.find("<trkpt lat=\"32.7500000\" lon=\"35.2400000\"></trkpt>")!=std::string::npos &&
+                xml.find("<trkpt lat=\"-32.5000000\" lon=\"-35.5000000\"></trkpt>")!=std::string::npos &&
+                xml.find("</trkseg></trk>")!=std::string::npos &&
+                xml.find("</gpx>")!=std::string::npos;
+            bool closed=writer.close();
+            if (file) std::fclose(file);
+            std::FILE* bad=std::tmpfile();
+            GpxWriter broken(syncFailure);
+            bool failure=bad && broken.begin(duplicateFile(bad)) &&
+                broken.append({32.75,35.24}) && !broken.finish();
+            broken.close();
+            if (bad) std::fclose(bad);
+            std::cout << storage << '|' << cleared << '|' << allocation << '|' << projection
+                      << '|' << rotation << '|' << crossing << '|' << outside << '|'
+                      << gpx << '|' << contents << '|' << closed << '|' << failure
+                      << '|' << idle << '|' << active << '|' << paused << '|'
+                      << resumed << '|' << menu;
+        } else if (p[0] == "BUTTON") {
+            using namespace nav_ui;
+            NavigationStateMachine fsm;
+            fsm.update(1);
+            ButtonControls controls;
+            std::string selection="NAVIGATION";
+            controls.update(Button::BOTTOM,true,0,fsm,selection);
+            controls.update(Button::BOTTOM,false,100,fsm,selection);
+            bool select=selection=="BATTERY" && fsm.state==SystemState::MAIN_MENU;
+            selection="NAVIGATION";
+            controls.update(Button::TOP,true,200,fsm,selection);
+            controls.update(Button::TOP,false,300,fsm,selection);
+            bool activate=fsm.state==SystemState::NAV_RECORDING;
+            controls.update(Button::TOP,true,400,fsm,selection);
+            controls.update(Button::TOP,false,500,fsm,selection);
+            bool record=fsm.nav_substate==NavSubState::RECORDING;
+            controls.update(Button::TOP,true,600,fsm,selection);
+            controls.update(Button::TOP,false,700,fsm,selection);
+            bool pause=fsm.nav_substate==NavSubState::PAUSED;
+            controls.update(Button::TOP,true,800,fsm,selection);
+            controls.update(Button::TOP,true,1800,fsm,selection);
+            controls.update(Button::TOP,false,1850,fsm,selection);
+            bool stop=fsm.nav_substate==NavSubState::IDLE_NAV && fsm.session_counter==2;
+            controls.update(Button::BOTTOM,true,2000,fsm,selection);
+            controls.update(Button::BOTTOM,true,3500,fsm,selection);
+            bool menu=fsm.state==SystemState::MAIN_MENU;
+            controls.update(Button::BOTTOM,true,6000,fsm,selection);
+            controls.update(Button::BOTTOM,false,6100,fsm,selection);
+            bool off=fsm.state==SystemState::POWER_OFF;
+            controls.update(Button::BOTTOM,true,7000,fsm,selection);
+            controls.update(Button::BOTTOM,true,11000,fsm,selection);
+            controls.update(Button::BOTTOM,false,11100,fsm,selection);
+            bool wake=fsm.state==SystemState::POWER_ON && fsm.boot_elapsed_sec==0;
+            fsm.update(1);
+            fsm.transition_to(SystemState::NAV_RECORDING);
+            controls.update(Button::TOP,true,12000,fsm,selection);
+            controls.update(Button::TOP,false,12049,fsm,selection);
+            bool too_short=fsm.nav_substate==NavSubState::IDLE_NAV;
+            controls.update(Button::TOP,true,12100,fsm,selection);
+            controls.update(Button::TOP,false,12600,fsm,selection);
+            bool gap=fsm.nav_substate==NavSubState::IDLE_NAV;
+            controls.update(Button::BOTTOM,true,13000,fsm,selection);
+            controls.update(Button::BOTTOM,true,17000,fsm,selection);
+            bool skipped_stage=fsm.state==SystemState::POWER_OFF &&
+                fsm.prev_state==SystemState::NAV_RECORDING;
+            std::cout << select << '|' << activate << '|' << record << '|' << pause << '|'
+                      << stop << '|' << menu << '|' << off << '|' << wake << '|'
+                      << too_short << '|' << gap << '|' << skipped_stage;
+        } else if (p[0] == "CENTER") {
+            using namespace nav_ui;
+            NavigationStateMachine fsm;
+            fsm.update(1);
+            fsm.transition_to(SystemState::NAV_RECORDING);
+            std::string selection="NAVIGATION", page="MAP";
+            bool north=handleTap(fsm,selection,page,50,390)==TapResult::HANDLED &&
+                fsm.map_orientation==MapOrientation::NORTH_UP;
+            const std::vector<double> pan{20,-10};
+            fsm.handle_event("PAN",&pan);
+            bool centered=handleTap(fsm,selection,page,50,390)==TapResult::HANDLED &&
+                !fsm.pan_active && fsm.pan_offset_px[0]==0 && fsm.pan_offset_px[1]==0 &&
+                fsm.map_orientation==MapOrientation::NORTH_UP;
+            bool head=handleTap(fsm,selection,page,50,390)==TapResult::HANDLED &&
+                fsm.map_orientation==MapOrientation::HEAD_UP;
+            std::cout << north << '|' << centered << '|' << head;
         } else if (p[0] == "BOOT") {
             StepScheduler scheduler;
             std::vector<RoutePoint> route(1);
@@ -363,7 +587,10 @@ int main() {
             UdpIngressResult result; std::string error;
             bool ok=ingress.parse(p[1] + "\r\n" + p[2] + "\r\n", 7, 42, result, error);
             std::cout << ok;
-            if (ok) std::cout << '|' << result.gps_sample->alt_m;
+            if (ok) std::cout << '|' << result.gps_sample->seq
+                << '|' << result.gps_sample->lat << '|' << result.gps_sample->lon
+                << '|' << result.gps_sample->alt_m << '|' << result.gps_sample->speed_mps
+                << '|' << result.gps_sample->bearing_deg;
         } else if (p[0] == "W") {
             UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
             UdpIngressResult r; std::string e;
@@ -488,6 +715,19 @@ def run():
             check("scheduler orientation and snapshot", "Q", [1, 1, 1, 1])
             check("RTC decode and fallback", "RTC", [1, 1, 1, 1, 1, 1])
             check("menu and HUD touch bounds", "UI", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+            check("center control orientation and recenter", "CENTER", [1, 1, 1])
+            check("button routing and power holds", "BUTTON", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
+            check("recorded trail geometry and GPX", "TRACK", [1] * 16)
+            proc.stdin.write("GPX_HEX\n")
+            proc.stdin.flush()
+            xml = ET.fromstring(bytes.fromhex(proc.stdout.readline().strip()))
+            points = xml.findall(".//{http://www.topografix.com/GPX/1/1}trkpt")
+            count += 1
+            if [(p.get("lat"), p.get("lon")) for p in points] != [
+                ("32.7500000", "35.2400000"), ("-32.5000000", "-35.5000000")
+            ]:
+                failures += 1
+                print("FAIL GPX document: incorrect recorded points")
             check("boot flow and recording elapsed", "BOOT", [1, 1, 1, 1, 1, 1])
             check("touch actions and settings no-op", "FLOW", [1, 1, 1, 1, 1, 1, 1])
             check("cache skips pinned LRU", "J", [1, 1, 0])
@@ -645,24 +885,25 @@ def run():
             point = parse_nmea_sentence(nmea)
             gps = validate_gps_sample(GpsSample("UDP", 7, 42, point["lat"], point["lon"],
                                                 speed_mps=point["speed_mps"], bearing_deg=point["bearing_deg"]))
-            req = "U|R|" + nmea
-            proc.stdin.write(req + "\n")
-            proc.stdin.flush()
-            actual = proc.stdout.readline().strip().split("|")
-            count += 1
-            expected = [1, 7, 42, gps.sample.lat, gps.sample.lon, gps.sample.alt_m, gps.sample.speed_mps,
-                        gps.sample.bearing_deg, 1]
-            if len(actual) != len(expected) or any(
-                not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12)
-                for a, b in zip(actual, expected)
-            ):
-                failures += 1
-                print(f"FAIL NMEA: Python={expected}, C++={actual}")
+            def compare_nmea_bundle(label, first, second):
+                nonlocal count, failures
+                proc.stdin.write("B|" + first + "|" + second + "\n")
+                proc.stdin.flush()
+                actual = proc.stdout.readline().strip().split("|")
+                count += 1
+                expected = [1, 7, gps.sample.lat, gps.sample.lon, 100.0,
+                            gps.sample.speed_mps, gps.sample.bearing_deg]
+                if len(actual) != len(expected) or any(
+                    not math.isclose(float(a), float(b), rel_tol=1e-12, abs_tol=1e-12)
+                    for a, b in zip(actual, expected)
+                ):
+                    failures += 1
+                    print(f"FAIL {label}: Python={expected}, C++={actual}")
             check("invalid NMEA checksum", "U|R|" + nmea[:-2] + "00", [0])
             check("invalid NMEA fix", "U|R|$GPRMC,123519,V,4807.038,N,01131.000,E,1,1", [0])
             gga = "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,100.0,M,46.9,M,,"
-            gga_point = parse_nmea_sentence(gga)
-            check("multi-sentence NMEA", "B|" + nmea + "|" + gga, [1, int(gga_point["ele"])])
+            compare_nmea_bundle("RMC then GGA bundle", nmea, gga)
+            compare_nmea_bundle("GGA then RMC bundle", gga, nmea)
             check("invalid snapshot JSON", 'U|H|{"version":1', [0])
             check("mode switch", "W|" + json.dumps(snapshot, separators=(",", ":")) + "|" + nmea, [1, 1, 1])
             proc.stdin.close()
