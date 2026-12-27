@@ -29,6 +29,8 @@
 #include "rtc_clock.h"
 #include "ui_layout.h"
 #include "button_controls.h"
+#include "battery_status.h"
+#include "power_key_config.h"
 #include "recording_track.h"
 #include "../osm_single_tile.h"
 #if __has_include("../navigation/imoled_config.h")
@@ -52,6 +54,8 @@ using hybrid_map::kWidth;
 
 constexpr uint32_t kNavTickMs = 250;
 constexpr uint32_t kTouchPollMs = 10;
+constexpr uint32_t kBatteryPollMs = 5000;
+constexpr uint32_t kShutdownNoticeMs = 1500;
 constexpr int kFlushRows = 32;
 constexpr uint32_t kRunIdleMs = 1500;
 constexpr size_t kCacheCap = 32;
@@ -234,6 +238,13 @@ size_t commandLength = 0;
 TaskMetric taskMetrics[TASK_COUNT];
 core::UdpIngress gpsIngress(core::UdpIngressMode::RAW_GPS_FOR_CORE);
 std::vector<core::GpsSample> pendingGps;
+battery_status::Reading battery;
+bool batteryPolled = false;
+uint32_t lastBatteryPollMs = 0;
+bool softwareOffActive = false;
+uint32_t softwareOffStartedMs = 0;
+bool eyesClosed = false;
+const char* powerOffRequest = nullptr;
 nav_recording::Track recordedTrack(ps_realloc, free);
 nav_recording::GpxWriter gpxWriter([](int descriptor) {
     return fsync(descriptor) == 0;
@@ -251,6 +262,7 @@ unsigned decodedRowCount = 0;
 
 void pollTouchAndSerial();
 void syncRecording();
+bool readPowerRegister(uint8_t reg, uint8_t& value);
 
 void reportBootError(const char* message) {
     bootFailed = true;
@@ -259,6 +271,7 @@ void reportBootError(const char* message) {
 
 bool initializeDisplay() {
     Wire.begin(15, 14, 400000);
+    Wire.setTimeOut(50);
     Wire.beginTransmission(kDisplayAddress);
     Wire.write(0x03);
     Wire.write(0x00);
@@ -505,6 +518,40 @@ rtc_clock::Status readRtcEpoch(double& utcEpoch) {
     return rtc_clock::decodeEpoch(registers, NAV_RTC_UTC_OFFSET_MINUTES, utcEpoch);
 }
 
+void pollBattery() {
+    const uint32_t now = millis();
+    if (batteryPolled && now - lastBatteryPollMs < kBatteryPollMs) return;
+    lastBatteryPollMs = now;
+    batteryPolled = true;
+    uint8_t chip = 0, status1 = 0, status2 = 0, percent = 0;
+    battery_status::Reading next;
+    if (readPowerRegister(0x03, chip) &&
+        (chip != 0x4a || (readPowerRegister(0x00, status1) &&
+                          readPowerRegister(0x01, status2) &&
+                          (!(status1 & 0x08) || readPowerRegister(0xa4, percent))))) {
+        next = battery_status::decode(chip, status1, status2, percent);
+    }
+    static bool first = true;
+    if (first || next.status != battery.status ||
+        next.charger_known != battery.charger_known ||
+        next.charger_connected != battery.charger_connected ||
+        next.charging != battery.charging) {
+        char percentLabel[8] = "--";
+        if (next.status == battery_status::Status::OK)
+            std::snprintf(percentLabel, sizeof(percentLabel), "%d", next.percent);
+        Serial.printf("[PMIC] %s battery_pct=%s charger=%s charging=%s\n",
+                      battery_status::statusText(next.status), percentLabel,
+                      next.charger_known ? (next.charger_connected ? "connected" : "disconnected") : "unknown",
+                      next.charger_known ? (next.charging ? "yes" : "no") : "unknown");
+        first = false;
+    }
+    battery = next;
+    if (state.power_level != core::PowerLevel::SAFE_MODE)
+        state.power_level = battery_status::lowPower(
+            state.power_level == core::PowerLevel::LOW_POWER, battery)
+            ? core::PowerLevel::LOW_POWER : core::PowerLevel::NORMAL;
+}
+
 void drawClock(const std::string& label) {
     display->setTextColor(GREEN);
     display->setTextSize(3);
@@ -534,6 +581,42 @@ void drawPageDots(const std::string& page) {
     display->fillCircle(340, 44, 8, page == "STATS" ? 0x0620 : 0x4229);
 }
 
+void drawBattery(const core::RenderSnapshot& snapshot, int y = 52) {
+    const bool valid = battery.status == battery_status::Status::OK;
+    char label[32];
+    if (valid)
+        std::snprintf(label, sizeof(label), "BAT %d%% %s", snapshot.batt_pct,
+                      snapshot.charger_connected ? (battery.charging ? "CHG" : "USB") : "");
+    else
+        std::snprintf(label, sizeof(label), "BAT -- %s",
+                      battery.charger_known && battery.charger_connected ? "USB" : "");
+    const bool low = valid && snapshot.batt_pct < 20;
+    drawText(182, y, label, 1, low ? RED : WHITE);
+    if (low) drawText(182, y + 13, "LOW BATTERY", 1, RED);
+}
+
+void drawBatteryIcon(int x, int y, uint16_t color, int fillWidth, int scale = 1) {
+    display->drawRoundRect(x - 13 * scale, y - 8 * scale, 26 * scale, 17 * scale, 3 * scale, color);
+    display->fillRect(x + 13 * scale, y - 3 * scale, 3 * scale, 7 * scale, color);
+    if (fillWidth > 0)
+        display->fillRect(x - 9 * scale, y - 4 * scale, fillWidth * scale, 9 * scale, color);
+}
+
+void drawMapBattery(const core::RenderSnapshot& snapshot) {
+    const bool valid = battery.status == battery_status::Status::OK;
+    constexpr uint16_t color = 0xfb87;
+    drawBatteryIcon(53, 75, color, valid ? snapshot.batt_pct * 14 / 100 : 0, 2);
+    char label[8];
+    if (valid)
+        std::snprintf(label, sizeof(label), "%d%%", snapshot.batt_pct);
+    else
+        std::snprintf(label, sizeof(label), "--%%");
+    drawText(100, 64, label, 3, color);
+    if (battery.charger_known && snapshot.charger_connected)
+        drawText(190, 69, battery.charging ? "CHG" : "USB", 2, color);
+    if (valid && snapshot.batt_pct < 20) drawText(25, 105, "LOW BATTERY", 2, RED);
+}
+
 void drawMenuCard(const nav_ui::Bounds& bounds, const char* name, bool selected) {
     drawBox(bounds, selected ? 0x2125 : 0x10e4, selected ? 0xfb87 : 0x4a69);
     const int x = bounds.x0 + 29;
@@ -542,9 +625,7 @@ void drawMenuCard(const nav_ui::Bounds& bounds, const char* name, bool selected)
         display->drawTriangle(x, y - 15, x - 13, y + 13, x + 13, y + 13, 0xfb87);
         display->drawLine(x, y - 10, x, y + 9, 0xfb87);
     } else if (std::strcmp(name, "BATTERY") == 0) {
-        display->drawRoundRect(x - 13, y - 8, 26, 17, 3, 0xfb87);
-        display->fillRect(x + 13, y - 3, 3, 7, 0xfb87);
-        display->fillRect(x - 9, y - 4, 14, 9, 0xfb87);
+        drawBatteryIcon(x, y, 0xfb87, 14);
     } else if (std::strcmp(name, "BRIGHTNESS") == 0) {
         display->drawCircle(x, y, 7, 0xfb87);
         display->drawLine(x - 14, y, x + 14, y, 0xfb87);
@@ -569,10 +650,15 @@ void drawMenu(const core::RenderSnapshot& snapshot) {
                             snapshot.rec_state == "PAUSED" ? "PAUSE" : "IDLE";
     drawText(44, 211, recording, 2);
     char buffer[32];
-    std::snprintf(buffer, sizeof(buffer), "%d%%  %s", snapshot.batt_pct,
-                  snapshot.charger_connected ? "CHG" : "BAT");
+    if (battery.status == battery_status::Status::OK)
+        std::snprintf(buffer, sizeof(buffer), "%d%%  %s", snapshot.batt_pct,
+                      snapshot.charger_connected ? "USB" : "BAT");
+    else
+        std::snprintf(buffer, sizeof(buffer), "--%%  %s",
+                      battery.charger_known && snapshot.charger_connected ? "USB" : "BAT");
     drawText(203, 180, buffer, 2);
-    drawText(203, 212, snapshot.power_level.c_str());
+    drawText(203, 212, battery.status == battery_status::Status::OK
+        ? snapshot.power_level.c_str() : "UNKNOWN");
     std::snprintf(buffer, sizeof(buffer), "%d%%", snapshot.brightness_pct);
     drawText(72, 350, buffer, 2);
     drawBox(nav_ui::brightness_down, 0x1967, 0x638d);
@@ -690,7 +776,7 @@ void drawMapHud(const core::RenderSnapshot& snapshot) {
     
     // Recording indicator
     drawRecordIcon(nav_ui::recording, snapshot.rec_state);
-    if (recordingError) drawText(10, 55, "GPX ERROR", 2, RED);
+    if (recordingError) drawText(10, 132, "GPX ERROR", 2, RED);
 }
 
 void renderScreen(const core::RenderSnapshot& snapshot) {
@@ -710,6 +796,10 @@ void renderScreen(const core::RenderSnapshot& snapshot) {
         drawText(20, 100, snapshot.state.c_str(), 2);
     }
     drawClock(snapshot.clock_hhmm);
+    if (state.state == core::SystemState::NAV_RECORDING && currentPage == "MAP")
+        drawMapBattery(snapshot);
+    else if (state.state == core::SystemState::MAIN_MENU)
+        drawBattery(snapshot);
 }
 
 void beginRun() {
@@ -848,6 +938,59 @@ void syncRecording() {
     }
 }
 
+void drawSoftwareOffEyes(bool closed) {
+    display->fillScreen(BLACK);
+    for (int x : {122, 246}) {
+        if (closed) {
+            display->fillRoundRect(x - 34, 222, 68, 6, 3, WHITE);
+        } else {
+            display->fillEllipse(x, 225, 34, 44, WHITE);
+            display->fillCircle(x, 230, 12, BLACK);
+        }
+    }
+    panel->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
+}
+
+void enterSoftwareOff(const char* reason) {
+    display->fillScreen(BLACK);
+    drawText(45, 170, "POWERING OFF...", 2);
+    panel->setBrightness(static_cast<uint8_t>(std::max(40, state.brightness_pct) * 255 / 100));
+    panel->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
+    Serial.printf("[PWR] shutdown notice reason=%s uptime_ms=%lu\n", reason,
+                  static_cast<unsigned long>(millis()));
+    delay(kShutdownNoticeMs);
+    state.stop_recording();
+    syncRecording();
+    if (state.state != core::SystemState::POWER_OFF &&
+        !state.transition_to(core::SystemState::POWER_OFF, reason)) {
+        Serial.println("[PWR] ERROR shutdown transition rejected");
+        return;
+    }
+    finishRun();
+    pendingGps.clear();
+    softwareOffStartedMs = millis();
+    eyesClosed = false;
+    drawSoftwareOffEyes(eyesClosed);
+    panel->setBrightness(255 * 20 / 100);
+    softwareOffActive = true;
+    havePreviousTouch = false;
+    Serial.printf("[PWR] POWER_OFF reason=%s uptime_ms=%lu software_off=1 panel=eyes; release PWR then hold for hardware-off\n",
+                  reason, static_cast<unsigned long>(millis()));
+}
+
+void wakeSoftwareOff() {
+    lastNavMs = millis();
+    panel->setBrightness(0);
+    core::RenderSnapshot snapshot;
+    snapshot.clock_hhmm = "--:--";
+    renderScreen(snapshot);
+    panel->draw16bitRGBBitmap(0, 0, framebuffer, kWidth, kHeight);
+    panel->setBrightness(static_cast<uint8_t>(state.brightness_pct * 255 / 100));
+    softwareOffActive = false;
+    Serial.printf("[PWR] WAKE uptime_ms=%lu state=POWER_ON\n",
+                  static_cast<unsigned long>(millis()));
+}
+
 void acceptGpsPacket() {
     const int packetLength = gpsUdp.parsePacket();
     if (packetLength <= 0) return;
@@ -962,7 +1105,9 @@ bool readPowerRegister(uint8_t reg, uint8_t& value) {
     Wire.write(reg);
     if (Wire.endTransmission(false) != 0 ||
         Wire.requestFrom(kPowerAddress, static_cast<uint8_t>(1)) != 1) return false;
-    value = Wire.read();
+    const int received = Wire.read();
+    if (received < 0) return false;
+    value = static_cast<uint8_t>(received);
     return true;
 }
 
@@ -979,6 +1124,15 @@ void pollButtons(uint32_t now) {
     if (!powerButtonReady) {
         if (now - lastPowerInitMs < 1000) return;
         lastPowerInitMs = now;
+        const power_key_config::Status config =
+            power_key_config::configure(readPowerRegister, writePowerRegister);
+        if (config != power_key_config::Status::OK) {
+            if (!powerButtonError)
+                Serial.printf("[BUTTON] ERROR configuring hardware power key: %s\n",
+                              power_key_config::statusText(config));
+            powerButtonError = true;
+            return;
+        }
         uint8_t enabled;
         if (!readPowerRegister(0x41, enabled) ||
             !writePowerRegister(0x41, enabled | kPowerKeyEdges) ||
@@ -989,7 +1143,7 @@ void pollButtons(uint32_t now) {
         }
         powerButtonReady = true;
         powerButtonError = false;
-        Serial.println("[BUTTON] PWR key ready");
+        Serial.println("[BUTTON] PWR key configured: hardware-off=8s power-on=2s (readback OK; hardware unverified)");
     }
     uint8_t status;
     if (!readPowerRegister(0x49, status) ||
@@ -1010,7 +1164,11 @@ void pollButtons(uint32_t now) {
     }
     if (edges & 0x02) powerButtonPressed = true;
     if (edges & 0x01) powerButtonPressed = false;
-    buttons.update(nav_ui::Button::BOTTOM, powerButtonPressed, now, state, menuSelection);
+    const bool handled = buttons.update(
+        nav_ui::Button::BOTTOM, powerButtonPressed, now, state, menuSelection, true);
+    if (handled && state.state == core::SystemState::POWER_OFF)
+        Serial.println("[PWR] Keep holding PWR for hardware-off (8s total)");
+    if (buttons.takePowerOffRequest()) powerOffRequest = "PWR button";
 }
 
 void pollTouchAndSerial() {
@@ -1023,7 +1181,8 @@ void pollTouchAndSerial() {
         pollButtons(lastTouchPollMs);
         uint16_t x = 0, y = 0;
         bool pressed = false;
-        if (readTouch(x, y, pressed)) {
+        if (!softwareOffActive && state.state != core::SystemState::POWER_OFF &&
+            readTouch(x, y, pressed)) {
             if (!pressed) {
                 if (havePreviousTouch && !touchLongTriggered) {
                     const int dx = static_cast<int>(previousTouchX) - touchStartX;
@@ -1099,7 +1258,18 @@ void pollTouchAndSerial() {
                 commandLine[commandLength] = '\0';
                 const std::string command(commandLine);
                 commandLength = 0;
-                if (command == "c") {
+                if (command == "WAKE") {
+                    Serial.println("[PWR] WAKE disabled; use hardware power-off and power-on");
+                } else if (command == "PWROFF") {
+                    if (state.state == core::SystemState::POWER_ON ||
+                        state.state == core::SystemState::POWER_OFF ||
+                        state.state == core::SystemState::FIRMWARE_UPDATE)
+                        Serial.println("[PWR] PWROFF rejected in current state");
+                    else
+                        powerOffRequest = "serial PWROFF";
+                } else if (state.state == core::SystemState::POWER_OFF || softwareOffActive) {
+                    Serial.println("[PWR] POWER_OFF: hold PWR for hardware-off");
+                } else if (command == "c") {
                     if (!state.handle_event("RECENTER"))
                         Serial.println("[INPUT] c rejected outside navigation");
                     else Serial.println("[INPUT] Pan cleared");
@@ -1163,6 +1333,8 @@ core::RenderSnapshot makeSnapshot(const core::NavSolution& solution) {
     snapshot.pan_active = state.pan_active;
     snapshot.pan_offset_px = state.pan_offset_px;
     snapshot.brightness_pct = state.brightness_pct;
+    snapshot.batt_pct = battery.percent;
+    snapshot.charger_connected = battery.charger_connected;
     snapshot.rec_state = core::nav_substate_name(state.nav_substate);
     snapshot.power_level = core::power_level_name(state.power_level);
     snapshot.recording_elapsed_sec = state.recording_elapsed_sec;
@@ -1286,7 +1458,44 @@ void loop() {
         delay(100);
         return;
     }
+    static bool serialConnected = false;
+    const bool connected = Serial.isConnected();
+    if (connected && !serialConnected) {
+        Serial.printf("[SERIAL] attached uptime_ms=%lu state=%s panel=%s%s\n",
+                      static_cast<unsigned long>(millis()), core::system_state_name(state.state),
+                      softwareOffActive ? "eyes" : "on",
+                      softwareOffActive ? "; hold PWR for hardware-off" : "");
+    }
+    serialConnected = connected;
     pollTouchAndSerial();
+    if (powerOffRequest) {
+        const char* reason = powerOffRequest;
+        powerOffRequest = nullptr;
+        if (powerButtonReady) enterSoftwareOff(reason);
+        else Serial.println("[PWR] ERROR software-off rejected: hardware key is not configured");
+    }
+    if (state.state == core::SystemState::POWER_OFF) {
+        if (!softwareOffActive) enterSoftwareOff("state transition");
+        const bool closed = nav_ui::powerOffEyesClosed(millis() - softwareOffStartedMs);
+        if (closed != eyesClosed) {
+            eyesClosed = closed;
+            drawSoftwareOffEyes(eyesClosed);
+        }
+        if (udpReady && gpsUdp.parsePacket() > 0) {
+            while (gpsUdp.available()) gpsUdp.read();
+        }
+        delay(10);
+        return;
+    }
+    if (softwareOffActive) {
+        if (state.state != core::SystemState::POWER_ON) {
+            Serial.println("[PWR] ERROR unexpected state in software-off display");
+            delay(100);
+            return;
+        }
+        wakeSoftwareOff();
+    }
+    pollBattery();
     wifiNetwork.poll(millis());
     if (udpReady) acceptGpsPacket();
 

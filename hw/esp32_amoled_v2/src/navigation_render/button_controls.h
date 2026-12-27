@@ -13,7 +13,8 @@ enum class Button { TOP, BOTTOM };
 class ButtonControls {
 public:
     bool update(Button button, bool pressed, uint32_t now,
-                core::NavigationStateMachine& state, std::string& selection) {
+                core::NavigationStateMachine& state, std::string& selection,
+                bool hardwarePowerKey = false) {
         Hold& hold = button == Button::TOP ? top_ : bottom_;
         if (pressed && !hold.pressed) {
             hold = Hold{};
@@ -34,11 +35,17 @@ public:
             if (elapsed >= 4000 && !hold.second) {
                 hold.second = true;
                 if (state.state == core::SystemState::POWER_OFF) {
-                    handled = state.transition_to(core::SystemState::POWER_ON);
+                    handled = hardwarePowerKey ||
+                        state.transition_to(core::SystemState::POWER_ON);
                 } else if (state.state != core::SystemState::POWER_ON &&
                            state.state != core::SystemState::FIRMWARE_UPDATE) {
-                    state.stop_recording();
-                    handled = state.transition_to(core::SystemState::POWER_OFF);
+                    if (hardwarePowerKey) {
+                        powerOffRequested_ = true;
+                        handled = true;
+                    } else {
+                        state.stop_recording();
+                        handled = state.transition_to(core::SystemState::POWER_OFF);
+                    }
                 }
             } else if (elapsed >= 1500 && !hold.first && !hold.second &&
                        state.state != core::SystemState::POWER_OFF) {
@@ -66,6 +73,12 @@ public:
 
     void cancel(Button button) {
         (button == Button::TOP ? top_ : bottom_) = Hold{};
+    }
+
+    bool takePowerOffRequest() {
+        const bool requested = powerOffRequested_;
+        powerOffRequested_ = false;
+        return requested;
     }
 
 private:
@@ -109,6 +122,7 @@ private:
 
     Hold top_;
     Hold bottom_;
+    bool powerOffRequested_ = false;
     int brightnessDirection_ = -1;
 };
 

@@ -193,11 +193,26 @@ write failures when possible.
 The BOOT button is the top control and PWR is the bottom control. On the map,
 a short BOOT press starts, pauses, or resumes recording; hold it for one
 second to stop. A short PWR press cycles menu selections, a 1.5-second hold
-switches between navigation and menu, and a 4-second hold enters or wakes
-from software power-off. PWR also has an independent hardware power function,
-so a sufficiently long hold may physically shut down the board. The firmware
-uses GPIO0 and AXP2101 power-key edge events; verify both buttons on the actual
-board. The settings screen remains incomplete.
+switches between navigation and menu, and a 4-second hold enters software-off.
+Release PWR when the shutdown notice appears. The firmware configures and
+reads back the AXP2101 for an 8-second physical power-off hold and a 2-second
+power-on hold. It reports configuration errors over serial and refuses
+software-off if the key configuration is unavailable. The firmware uses GPIO0
+and AXP2101 power-key edge events; verify both buttons on the actual board.
+
+Software-off displays `POWERING OFF...`, stops and exports any recording,
+then shows blinking eyes at reduced brightness. The ESP32 and panel remain
+powered. Release PWR, then hold it again for 8 seconds for the PMIC to request
+hardware-off. Software does not wake on that hold. To power on, hold PWR for
+approximately 2 seconds and release when the board starts; the AXP2101 does
+not support a 4-second power-on threshold. The PMIC must retain battery or USB
+power to detect the button; its timing settings may reset after complete loss
+of PMIC power. USB insertion or another supply may
+cause an immediate restart or leave some circuits powered. A hardware reset can
+also remove the eyes without cutting power. The eyes disappearing alone do not
+prove that voltage was cut: verify the rails or supply current on the board.
+Hardware-off, restart and timings have not been physically verified. The
+settings screen remains incomplete.
 
 Touch is polled at a nominal 10 ms interval, including during map rendering
 and between display-transfer strips. The periodic serial status includes
@@ -209,7 +224,10 @@ menu, stats and map screens. An unavailable, stopped or invalid RTC shows
 `--:--` and reports its status over serial; this firmware does not set the
 clock. USB serial commands are line-based:
 `c` recenters, `z(0)` through `z(5)` select zoom 11 through 16, `H` selects
-head-up, `N` selects north-up, and `m` returns to the main menu. These commands and touch pan are routed
+head-up, `N` selects north-up, and `m` returns to the main menu. `PWROFF`
+requests software-off; `WAKE` is disabled so a serial command cannot remove
+the eyes without a hardware restart or power cycle. Commands are case-sensitive.
+These commands and touch pan are routed
 through `NavigationStateMachine`; zoom bounds use `ZOOM_MIN_LEVEL` and
 `ZOOM_MAX_LEVEL`. `q` writes the current run log immediately. Otherwise the
 firmware closes a run after 1.5 seconds without GPS packets. It appends
@@ -223,7 +241,21 @@ hardware behaviors.
 
 The on-device controls use the Python baseline's principal bounds, but the
 display uses simplified GFX icons and fonts rather than its antialiased PIL
-sprites. Battery/charger still use snapshot defaults, elevation has no
+sprites. The standalone renderer reads the AXP2101 at `0x34` every five seconds
+without changing its configuration: ID `0x03`, input/battery status `0x00` and
+`0x01`, and fuel-gauge percentage `0xa4`. Battery status is shown on the main
+menu and map only; `--%` means the chip, battery or gauge cannot be read.
+An I2C failure falls back to 0% and no
+charger in the snapshot while retaining the previous power level.
+Charger-connected means VBUS is good and present; `CHG` indicates active
+charging and `USB` indicates a connected supply. Low battery is shown below
+20%; `LOW_POWER` enters below 20% without a charger and clears at 35% with
+the charger connected, matching simulator thresholds without automatically
+changing brightness. The firmware does not configure the fuel gauge or infer
+SAFE_MODE from voltage. The larger map battery indicator beneath the clock uses
+the main-menu icon color, with a red low-battery warning below 20%.
+Gauge calibration and readings require physical board
+verification. Elevation has no
 hardware source, and the full Python overlay and settings interaction
 is not implemented. The hybrid snapshot receiver remains map-only and does
 not use the standalone application's RTC/screen renderer. Physical layout,

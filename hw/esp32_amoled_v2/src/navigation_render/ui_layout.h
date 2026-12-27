@@ -3,10 +3,15 @@
 #include "state_machine.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace nav_ui {
+
+inline bool powerOffEyesClosed(uint32_t elapsedMs) {
+    return elapsedMs % 3000 >= 2800;
+}
 
 struct Bounds {
     int x0, y0, x1, y1;
