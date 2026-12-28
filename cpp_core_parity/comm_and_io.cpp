@@ -44,7 +44,9 @@ bool validate_gps_sample(const GpsSample& sample) {
         (sample.satellites && (*sample.satellites < 0 || *sample.satellites > 99)) ||
         (sample.hdop && (!std::isfinite(*sample.hdop) || *sample.hdop < 0)) ||
         (sample.geoid_sep_m && !std::isfinite(*sample.geoid_sep_m)) ||
-        (sample.utc_epoch_sec && (!std::isfinite(*sample.utc_epoch_sec) || *sample.utc_epoch_sec < 0)))
+        (sample.utc_epoch_sec && (!std::isfinite(*sample.utc_epoch_sec) || *sample.utc_epoch_sec < 0)) ||
+        (sample.utc_seconds_of_day && (!std::isfinite(*sample.utc_seconds_of_day) ||
+            *sample.utc_seconds_of_day < 0 || *sample.utc_seconds_of_day >= 86400)))
         return false;
     return sample.timestamp_sec >= 0.0 &&
            sample.lat >= -90.0 && sample.lat <= 90.0 &&
@@ -653,7 +655,23 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
     sample.timestamp_sec = timestamp;
     type = parts.empty() || parts[0].size() < 3 ? "" :
         parts[0].substr(parts[0].size() - 3);
-    if (type == "GSA" || type == "GSV" || type == "VTG" || type == "ZDA") return true;
+    if (type == "GSA" || type == "GSV" || type == "VTG") return true;
+    if (type == "ZDA") {
+        int hour, minute, day, month;
+        double second, epoch;
+        if (parts.size() < 5 || !nmea_clock(parts[1], hour, minute, second) ||
+            !nmea_integer(parts[2], 31, day) || !nmea_integer(parts[3], 12, month) ||
+            parts[4].size() != 4 ||
+            !std::all_of(parts[4].begin(), parts[4].end(), [](unsigned char c) { return std::isdigit(c); }) ||
+            !utc_time::epoch((parts[4][0] - '0') * 1000 + (parts[4][1] - '0') * 100 +
+                             (parts[4][2] - '0') * 10 + parts[4][3] - '0',
+                             month, day, hour, minute, second, epoch)) {
+            error = "Invalid ZDA date or time";
+            return false;
+        }
+        output.zda_utc_epoch_sec = epoch;
+        return true;
+    }
     if ((type != "RMC" && type != "GGA") || parts.size() < 9) {
         error = "Unsupported or invalid NMEA sentence";
         return false;
@@ -665,6 +683,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
         return false;
     }
     fix_time = parts[1];
+    if (!parts[1].empty()) sample.utc_seconds_of_day = hour * 3600.0 + minute * 60.0 + second;
     sample.altitude_available = false;
     if (type == "RMC") {
         if (parts[2] != "A" && parts[2] != "V") {
@@ -774,6 +793,8 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                 UdpIngressResult candidate;
                 std::string type, fix_time;
                 if (parse_nmea(line, seq, timestamp_sec, candidate, type, fix_time, line_error)) {
+                    if (candidate.zda_utc_epoch_sec)
+                        result.zda_utc_epoch_sec = candidate.zda_utc_epoch_sec;
                     if (!candidate.gps_sample) {
                         ignored = true;
                         continue;
@@ -788,6 +809,7 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                         have_rmc = false;
                     }
                     current_time = fix_time;
+                    merged_sample.utc_seconds_of_day = parsed_sample.utc_seconds_of_day;
                     const bool valid = merged_sample.valid && parsed_sample.valid;
                     if (type == "RMC") {
                         merged_sample.lat = parsed_sample.lat;

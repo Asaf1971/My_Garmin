@@ -55,7 +55,9 @@ The raw RMC time/date and GGA time fields are hex-encoded byte strings, up to
 the last fields of each type in the datagram and may not be the sentence the
 parser selected. `timestamp_rtc_raw_hex` is the 11 register bytes already read
 for the existing RTC fallback; an empty value and `timestamp_has_rtc_raw=0`
-mean unavailable. No additional RTC reads, sync, or drift checks are performed.
+mean unavailable. The recorder diagnostics do not initiate RTC reads or
+sync; the separate GPS-driven RTC sync path is described in the hardware
+README. No RTC drift checks are performed by the ring buffer.
 
 `timestamp_recovery` is 0 none, 1 pending, 2 later fix buffered, 3 GPX saved,
 4 recording ended without a later fix, or 5 save failed after buffering.
@@ -78,4 +80,4 @@ packets lost before the receiver sees them.
 An orderly software shutdown writes pending captures with fewer than 10 post
 samples. Sudden power loss, failure to mount SD at boot, or SD failure during
 the dump can prevent persistence; errors are printed on serial. RTC sync and
-drift are not instrumented.
+drift are not ring-buffer triggers.

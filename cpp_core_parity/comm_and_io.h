@@ -48,6 +48,7 @@ struct GpsSample {
     std::optional<double> hdop;
     std::optional<double> geoid_sep_m;
     std::optional<double> utc_epoch_sec;
+    std::optional<double> utc_seconds_of_day;
     bool altitude_available = true;
 };
 
@@ -144,6 +145,7 @@ struct UdpIngressResult {
     std::vector<TileKey> active_tiles;
     std::optional<std::vector<TileKey>> render_tiles;
     std::optional<GpsSample> gps_sample;
+    std::optional<double> zda_utc_epoch_sec;
     uint32_t boot_id = 0;
     uint64_t seq = 0;
     bool has_fix = false;

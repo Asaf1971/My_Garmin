@@ -259,6 +259,79 @@ int main() {
             r[7]=0x32;
             bool bad=rtc_clock::decodeEpoch(r,120,epoch)==rtc_clock::Status::INVALID_DATA;
             std::cout << ok << '|' << epoch << '|' << bad;
+        } else if (p[0] == "RTC_SYNC") {
+            double epoch=0; utc_time::epoch(2026,12,31,23,59,59,epoch);
+            uint8_t encoded[7];
+            bool encoded_ok=rtc_clock::encodeEpoch(epoch,120,false,encoded);
+            uint8_t rtc[11]={0,0,0,0,0,0,0,0,0,0,0};
+            auto write=[&](uint8_t start, const uint8_t* bytes, size_t count) {
+                for (size_t i=0; i<count; ++i) rtc[start+i]=bytes[i];
+                return true;
+            };
+            rtc[4]=0x80;
+            bool os=rtc_clock::decodeEpoch(rtc,120,epoch)==rtc_clock::Status::OSCILLATOR_STOPPED;
+            double target=0; utc_time::epoch(2026,12,31,23,59,59,target);
+            bool written=rtc_clock::writeTime(rtc[0],encoded,write);
+            double decoded=0;
+            bool roundtrip=rtc_clock::decodeEpoch(rtc,120,decoded)==rtc_clock::Status::OK && decoded==target;
+            bool rollover=rtc[6]==0x01 && rtc[7]==0x01 && rtc[9]==0x01 && rtc[10]==0x27;
+            bool twelve=rtc_clock::encodeEpoch(target,120,true,encoded) &&
+                rtc_clock::writeTime(0x02,encoded,write) &&
+                rtc_clock::decodeEpoch(rtc,120,decoded)==rtc_clock::Status::OK && decoded==target;
+            uint8_t failed[11]={0,0,0,0,0,0,0,0,0,0,0};
+            int calls=0;
+            auto failData=[&](uint8_t start, const uint8_t* bytes, size_t count) {
+                ++calls;
+                if (start==0x04) return false;
+                for (size_t i=0; i<count; ++i) failed[start+i]=bytes[i];
+                return true;
+            };
+            bool stopped_on_failure=!rtc_clock::writeTime(0,encoded,failData) &&
+                calls==2 && (failed[0]&0x20)!=0;
+            rtc_clock::SyncGuard g;
+            bool initial=g.accept(target) && g.due(0);
+            g.attempted(0);
+            bool retry=!g.due(29999) && g.due(30000);
+            g.attempted(30000); g.succeeded();
+            bool limit=!g.due(329999) && g.due(330000);
+            g.clockInvalid();
+            bool invalid_retry=!g.due(59999) && g.due(60000);
+            bool rejects=!g.accept(target-1) && !g.accept(NAN) && !g.accept(0) &&
+                rtc_clock::wouldRegress(target,rtc_clock::Status::OK,target+1) &&
+                !rtc_clock::wouldRegress(target,rtc_clock::Status::OSCILLATOR_STOPPED,target+1);
+            g.fix(86399,1000);
+            bool matches=g.zdaMatchesFix(target,1000) && g.zdaMatchesFix(target+2,3000) &&
+                !g.zdaMatchesFix(target+10,1000) && !g.zdaMatchesFix(target+4,5001);
+            g.noFix(); matches=matches && !g.zdaMatchesFix(target,1000);
+            uint8_t retained[11];
+            for (int i=0; i<11; ++i) retained[i]=rtc[i];
+            rtc_clock::SyncGuard rebooted;
+            bool retained_ok=rtc_clock::decodeEpoch(retained,120,decoded)==rtc_clock::Status::OK &&
+                decoded==target && rebooted.accept(target-10) &&
+                rtc_clock::wouldRegress(target-10,rtc_clock::Status::OK,decoded);
+            retained[4] |= 0x80;
+            bool drained=rtc_clock::decodeEpoch(retained,120,decoded)==rtc_clock::Status::OSCILLATOR_STOPPED;
+            auto restore=[&](uint8_t start, const uint8_t* bytes, size_t count) {
+                for (size_t i=0; i<count; ++i) retained[start+i]=bytes[i];
+                return true;
+            };
+            drained=drained && rtc_clock::writeTime(retained[0],encoded,restore) &&
+                rtc_clock::decodeEpoch(retained,120,decoded)==rtc_clock::Status::OK && decoded==target;
+            std::cout << encoded_ok << '|' << os << '|' << written << '|' << roundtrip << '|'
+                      << rollover << '|' << twelve << '|' << stopped_on_failure << '|'
+                      << initial << '|' << retry << '|' << limit << '|' << rejects << '|' << matches
+                      << '|' << retained_ok << '|' << drained << '|' << invalid_retry;
+        } else if (p[0] == "NMEA_TIME") {
+            std::string packet;
+            for (size_t i=1; i<p.size(); ++i) packet += p[i] + "\r\n";
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            bool ok=ingress.parse(packet,7,42,result,error);
+            std::cout << ok << '|' << bool(result.gps_sample) << '|'
+                      << (result.gps_sample && result.gps_sample->valid) << '|'
+                      << (result.gps_sample ? result.gps_sample->utc_seconds_of_day.value_or(-1) : -1) << '|'
+                      << (result.gps_sample ? result.gps_sample->utc_epoch_sec.value_or(-1) : -1) << '|'
+                      << result.zda_utc_epoch_sec.value_or(-1) << '|' << error;
         } else if (p[0] == "NMEA_EXT") {
             std::string packet;
             for (size_t i=1; i<p.size(); ++i) packet += p[i] + "\r\n";

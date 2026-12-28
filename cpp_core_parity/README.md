@@ -42,7 +42,9 @@ datagram (not across datagrams). The caller supplies sequence and monotonic
 time; RMC supplies optional UTC epoch, and GGA supplies optional altitude,
 quality, satellites, HDOP and geoid separation. An RMC void or GGA quality
 zero produces an explicit `valid=false`, `has_fix=false` update. GSA, GSV,
-VTG and ZDA are ignored after checksum validation. Missing altitude is marked
+VTG are ignored after checksum validation. ZDA supplies a separate UTC epoch;
+it has no fix-validity flag and must be associated with a fresh valid fix
+before use. Missing altitude is marked
 unavailable, not treated as a measured zero. The hybrid snapshot mode is used
 by the desktop UDP sender and the hybrid AMOLED firmware.
 

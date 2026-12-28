@@ -152,8 +152,9 @@ checksummed `$GPRMC` and `$GPGGA` sentences with a shared UTC timestamp. RMC
 provides position, speed and bearing; GGA provides fix quality and GPX altitude.
 The hardware parser merges both lines with matching times into one GPS sample,
 preserving RMC speed, bearing and UTC alongside GGA altitude and fix metadata.
-Void RMC or zero-quality GGA reports loss of fix; GSA, GSV, VTG and ZDA
-sentences are ignored. Use `--sentences rmc` or `--sentences gga`
+Void RMC or zero-quality GGA reports loss of fix; GSA, GSV and VTG
+sentences are ignored. ZDA can supply UTC for RTC synchronization when its
+time matches a valid fix received within three seconds. Use `--sentences rmc` or `--sentences gga`
 to select one sentence, `--loop` to repeat the track, and `--steps` to cap the
 number of transmitted fixes. GGA defaults to 8 satellites, 0.9 HDOP and 0.0 m
 geoid separation; `--satellites`, `--hdop` and `--geoid-separation` override
@@ -221,8 +222,20 @@ status period; blocking hardware operations can make it longer than 10 ms.
 
 The PCF85063 RTC at I2C address `0x51` supplies the top-bar clock on the boot,
 menu, stats and map screens. An unavailable, stopped or invalid RTC shows
-`--:--` and reports its status over serial; this firmware does not set the
-clock. USB serial commands are line-based:
+`--:--` and reports its status over serial. Valid GPS RMC time, or ZDA time
+associated with a fresh valid fix, can set the RTC using the same fixed local
+offset as the recorder. GPS time must be in 2020-2099, not regress relative to
+previously accepted GPS time, and not move a valid RTC backwards. The RTC is
+read before setting and verified afterwards. Successful synchronization is
+limited to once per five minutes; failed attempts retry after 30 seconds.
+If the normal clock read detects a fault, a new attempt may occur after the
+30-second retry interval instead of waiting five minutes.
+The RTC stores local time, not UTC, and the fixed offset does not adjust for
+daylight saving. Serial reports sync failures and successful verification.
+Power-loss retention depends on the board's RTC power supply; after loss of
+clock integrity, a fresh valid GPS time is needed to resynchronize. The write
+and full battery-drain behavior require verification on the physical board.
+USB serial commands are line-based:
 `c` recenters, `z(0)` through `z(5)` select zoom 11 through 16, `H` selects
 head-up, `N` selects north-up, and `m` returns to the main menu. `PWROFF`
 requests software-off; `WAKE` is disabled so a serial command cannot remove

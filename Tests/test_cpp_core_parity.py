@@ -15,6 +15,45 @@ from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_rtc_gps_sync_and_nmea_time_sources(self):
+        requests = [
+            "RTC_SYNC",
+            "NMEA_TIME|$GNZDA,123456.25,20,12,2026,,",
+            "NMEA_TIME|$GNZDA,123456,31,02,2026,,",
+            "NMEA_TIME|$GNZDA,256000,20,12,2026,,",
+            "NMEA_TIME|$GPRMC,123456.25,A,3245.0000,N,03514.4000,E,0,0,201226,,,",
+            "NMEA_TIME|$GPRMC,123456,V,,,,,,,",
+            "NMEA_TIME|$GPGGA,123456.25,3245.0000,N,03514.4000,E,1,08,0.9,100.0,M,0,M,,"
+            "|$GNZDA,123456.25,20,12,2026,,",
+            "NMEA_TIME|$GNZDA,123456,20,12,2026,,*00",
+            "NMEA_TIME|$GPGGA,123456.25,,,,,0,00,,,,,,,"
+            "|$GNZDA,123456.25,20,12,2026,,",
+            "NMEA_TIME|$GPRMC,123456,A,3245.0000,N,03514.4000,E,0,0,310226,,,",
+        ]
+        with tempfile.TemporaryDirectory(prefix="rtc_gps_sync_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            result = subprocess.run([str(exe)], input="\n".join(requests) + "\n",
+                                    text=True, capture_output=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0].split("|"), ["1"] * 15)
+        expected = datetime(2026, 12, 20, 12, 34, 56, 250000, tzinfo=timezone.utc).timestamp()
+        zda = lines[1].split("|")
+        self.assertEqual(zda[:3], ["1", "0", "0"])
+        self.assertEqual(float(zda[5]), expected)
+        self.assertEqual(lines[2].split("|")[0], "0")
+        self.assertEqual(lines[3].split("|")[0], "0")
+        rmc = lines[4].split("|")
+        self.assertEqual(rmc[:3], ["1", "1", "1"])
+        self.assertEqual(float(rmc[3]), 45296.25)
+        self.assertEqual(float(rmc[4]), expected)
+        self.assertEqual(lines[5].split("|")[:3], ["1", "1", "0"])
+        combined = lines[6].split("|")
+        self.assertEqual(combined[:3], ["1", "1", "1"])
+        self.assertEqual(float(combined[5]), expected)
+        self.assertEqual(lines[7].split("|")[0], "0")
+        self.assertEqual(lines[8].split("|")[:3], ["1", "1", "0"])
+        self.assertEqual(lines[9].split("|")[0], "0")
+
     def test_wifi_modes_fallback_reconnect_and_udp_rebinding(self):
         with tempfile.TemporaryDirectory(prefix="wifi_lifecycle_") as tmp:
             exe = verify_comm_and_io.build_harness(Path(tmp))

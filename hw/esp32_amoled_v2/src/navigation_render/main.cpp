@@ -844,6 +844,68 @@ rtc_clock::Status readRtcEpoch(double& utcEpoch, uint8_t (&registers)[11], bool&
     return rtc_clock::decodeEpoch(registers, NAV_RTC_UTC_OFFSET_MINUTES, utcEpoch);
 }
 
+rtc_clock::SyncGuard rtcSyncGuard;
+
+bool writeRtcRegisters(uint8_t first, const uint8_t* values, size_t count) {
+    Wire.beginTransmission(kRtcAddress);
+    if (Wire.write(first) != 1 || Wire.write(values, count) != count) {
+        Wire.endTransmission(true);
+        return false;
+    }
+    return Wire.endTransmission(true) == 0;
+}
+
+void syncRtcFromGps(double epoch, uint32_t now) {
+    static bool timeRejected = false;
+    if (!rtcSyncGuard.accept(epoch)) {
+        if (!timeRejected)
+            Serial.println("[RTC] GPS time rejected: invalid, out of range, or regressed");
+        timeRejected = true;
+        return;
+    }
+    if (timeRejected) Serial.println("[RTC] GPS time accepted again");
+    timeRejected = false;
+    if (!rtcSyncGuard.due(now)) return;
+    rtcSyncGuard.attempted(now);
+    double previous = 0;
+    uint8_t raw[11];
+    bool hasRaw = false;
+    const rtc_clock::Status status = readRtcEpoch(previous, raw, hasRaw);
+    if (!hasRaw) {
+        Serial.println("[RTC] GPS sync failed: RTC read error");
+        return;
+    }
+    if (rtc_clock::wouldRegress(epoch, status, previous)) {
+        Serial.println("[RTC] GPS sync rejected: would move valid RTC backwards");
+        return;
+    }
+    uint8_t dateTime[7];
+    if (!rtc_clock::encodeEpoch(epoch, NAV_RTC_UTC_OFFSET_MINUTES, (raw[0] & 0x02) != 0, dateTime)) {
+        Serial.println("[RTC] GPS sync rejected: local time outside RTC range");
+        return;
+    }
+    if (!rtc_clock::writeTime(raw[0], dateTime, writeRtcRegisters)) {
+        Serial.println("[RTC] GPS sync failed: RTC write error");
+        return;
+    }
+    double verified = 0;
+    uint8_t verifyRaw[11];
+    bool hasVerifyRaw = false;
+    const rtc_clock::Status verifyStatus = readRtcEpoch(verified, verifyRaw, hasVerifyRaw);
+    const double expected = std::floor(epoch);
+    if (verifyStatus != rtc_clock::Status::OK || verified < expected || verified > expected + 2) {
+        Serial.println("[RTC] GPS sync failed: RTC verification error");
+        return;
+    }
+    rtcSyncGuard.succeeded();
+    Serial.println("[RTC] GPS time synchronized and verified");
+}
+
+void syncRtcFromZda(const core::UdpIngressResult& result, uint32_t now) {
+    if (result.zda_utc_epoch_sec && rtcSyncGuard.zdaMatchesFix(*result.zda_utc_epoch_sec, now))
+        syncRtcFromGps(*result.zda_utc_epoch_sec, now);
+}
+
 void pollBattery() {
     const uint32_t now = millis();
     if (batteryPolled && now - lastBatteryPollMs < kBatteryPollMs) return;
@@ -1441,11 +1503,13 @@ void acceptGpsPacket() {
         return;
     }
     if (!result.gps_sample) {
+        syncRtcFromZda(result, millis());
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
     }
     ++gpsSequence;
     if (!result.gps_sample->valid) {
+        rtcSyncGuard.noFix();
         if (!diagnosticNoFix) diagnosticNoFixSinceMs = millis();
         diagnosticNoFix = true;
         diagnosticData.have_fix = false;
@@ -1455,6 +1519,14 @@ void acceptGpsPacket() {
         return;
     }
     const uint32_t fixNow = millis();
+    if (result.gps_sample->utc_seconds_of_day)
+        rtcSyncGuard.fix(*result.gps_sample->utc_seconds_of_day, fixNow);
+    else
+        rtcSyncGuard.noFix();
+    if (result.gps_sample->utc_epoch_sec)
+        syncRtcFromGps(*result.gps_sample->utc_epoch_sec, fixNow);
+    else
+        syncRtcFromZda(result, fixNow);
     if (diagnosticSeenFix && !diagnosticGpsStalled &&
         fixNow - diagnosticLastFixMs >= diagnostic::kGpsStallMs)
         diagnosticTrigger(diagnostic::Trigger::GPS_STALL, "valid_fix_gap");
@@ -1923,6 +1995,7 @@ void runNavigationTick() {
     core::RenderSnapshot snapshot = makeSnapshot(solution);
     char clockLabel[6];
     const rtc_clock::Status clockStatus = readRtcClock(clockLabel);
+    if (clockStatus != rtc_clock::Status::OK) rtcSyncGuard.clockInvalid();
     static bool firstClockRead = true;
     static rtc_clock::Status previousClockStatus = rtc_clock::Status::IO_ERROR;
     if (firstClockRead || clockStatus != previousClockStatus) {
