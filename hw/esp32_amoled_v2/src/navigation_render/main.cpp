@@ -17,6 +17,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -32,6 +33,7 @@
 #include "battery_status.h"
 #include "power_key_config.h"
 #include "recording_track.h"
+#include "diagnostic_ring.h"
 #include "../osm_single_tile.h"
 #if __has_include("../navigation/imoled_config.h")
 #include "../navigation/imoled_config.h"
@@ -223,6 +225,7 @@ bool touchMoved = false;
 bool touchOnControl = false;
 bool touchLongTriggered = false;
 bool touchPanStarted = false;
+bool diagnosticTouchReported = false;
 uint32_t touchStartedMs = 0;
 std::array<double, 2> touchStartPan{{0.0, 0.0}};
 bool touchStartPanActive = false;
@@ -253,6 +256,40 @@ bool recordingActive = false;
 bool recordingError = false;
 uint32_t nextRecordingNumber = 1;
 char recordingPath[56] = {};
+diagnostic::Ring diagnosticRing;
+diagnostic::Sample diagnosticData;
+uint32_t diagnosticLastSampleMs = 0;
+uint32_t diagnosticLastPacketMs = 0;
+uint32_t diagnosticLastFixMs = 0;
+uint32_t diagnosticNoFixSinceMs = 0;
+uint32_t diagnosticPreviousBearingMs = 0;
+double diagnosticPreviousBearing = 0;
+double diagnosticPreviousHeading = 0;
+uint32_t diagnosticPreviousHeadingMs = 0;
+bool diagnosticSeenPacket = false;
+bool diagnosticSeenFix = false;
+bool diagnosticNoFix = false;
+bool diagnosticHaveBearing = false;
+bool diagnosticHaveHeading = false;
+bool diagnosticGpsStalled = false;
+bool diagnosticUdpStalled = false;
+bool diagnosticSkipTouchGap = false;
+bool diagnosticLastRecordingError = false;
+unsigned diagnosticTouchErrors = 0;
+unsigned diagnosticFileNumber = 1;
+bool diagnosticWriteRetryPending = false;
+uint32_t diagnosticLastWriteFailureMs = 0;
+bool diagnosticTimestampPending = false;
+
+struct DiagnosticRecoveryNote {
+    bool used = false;
+    uint32_t rejectedSeq = 0, eventMs = 0, recoveredSeq = 0, lastFailureMs = 0;
+    diagnostic::TimestampRecovery state = diagnostic::TimestampRecovery::PENDING;
+    diagnostic::TimestampRecovery written = diagnostic::TimestampRecovery::PENDING;
+    bool retryPending = false, stopped = false;
+    char path[48] = {};
+};
+DiagnosticRecoveryNote diagnosticRecoveryNotes[diagnostic::kSessionLimit + diagnostic::kMaxCaptures];
 
 PNG* activePng = nullptr;
 TileBuffer* activeTile = nullptr;
@@ -263,6 +300,294 @@ unsigned decodedRowCount = 0;
 void pollTouchAndSerial();
 void syncRecording();
 bool readPowerRegister(uint8_t reg, uint8_t& value);
+
+void diagnosticTrackRecovery(uint32_t rejectedSeq) {
+    for (auto& note : diagnosticRecoveryNotes) {
+        if (note.used && note.rejectedSeq == rejectedSeq) return;
+    }
+    for (auto& note : diagnosticRecoveryNotes) {
+        if (note.used) continue;
+        note = DiagnosticRecoveryNote{};
+        note.used = true;
+        note.rejectedSeq = rejectedSeq;
+        return;
+    }
+    Serial.println("[DIAG] ERROR recovery tracking capacity exhausted");
+}
+
+void diagnosticRecoveryChanged(diagnostic::TimestampRecovery status) {
+    diagnosticData.timestamp.recovery = status;
+    for (auto& note : diagnosticRecoveryNotes) {
+        if (!note.used || note.rejectedSeq != diagnosticData.timestamp.rejected_seq) continue;
+        note.state = status;
+        note.eventMs = millis();
+        note.recoveredSeq = diagnosticData.timestamp.recovered_seq;
+    }
+}
+
+void diagnosticBindRecovery(const diagnostic::Capture& capture, const char* path) {
+    if (capture.trigger != diagnostic::Trigger::GPX_ERROR ||
+        std::strcmp(capture.reason, "recording_error_set") != 0 ||
+        capture.records[capture.pre].timestamp.recovery != diagnostic::TimestampRecovery::PENDING)
+        return;
+    const auto& timestamp = capture.records[capture.pre].timestamp;
+    for (auto& note : diagnosticRecoveryNotes) {
+        if (note.used && note.rejectedSeq == timestamp.rejected_seq && !note.path[0]) {
+            std::snprintf(note.path, sizeof(note.path), "%s", path);
+            return;
+        }
+    }
+}
+
+diagnostic::Sample diagnosticSnapshot() {
+    diagnostic::Sample sample = diagnosticData;
+    sample.ms = millis();
+    sample.gps_age_ms = diagnosticSeenFix ? sample.ms - diagnosticLastFixMs : UINT32_MAX;
+    sample.udp_age_ms = diagnosticSeenPacket ? sample.ms - diagnosticLastPacketMs : UINT32_MAX;
+    sample.gps_seq = static_cast<uint32_t>(gpsSequence);
+    sample.rejected = rejectedGps;
+    sample.backlog = static_cast<uint32_t>(pendingGps.size());
+    sample.recording_state = static_cast<int>(state.nav_substate);
+    sample.recording_active = recordingActive;
+    sample.recording_error = recordingError;
+    sample.sd_ready = sdReady;
+    sample.battery_status = static_cast<int>(battery.status);
+    sample.battery_pct = battery.status == battery_status::Status::OK ? battery.percent : -1;
+    sample.charger = battery.charger_known ? static_cast<int>(battery.charger_connected) : -1;
+    sample.charging = battery.charger_known ? static_cast<int>(battery.charging) : -1;
+    sample.power_level = static_cast<int>(state.power_level);
+    sample.map_orientation = static_cast<int>(state.map_orientation);
+    sample.raw_heading_delta_deg = std::remainder(sample.raw_bearing_deg - sample.heading_deg, 360.0);
+    return sample;
+}
+
+void diagnosticTrigger(diagnostic::Trigger trigger, const char* reason) {
+    const auto result = diagnosticRing.trigger(trigger, reason, diagnosticSnapshot());
+    if (result == diagnostic::TriggerResult::ACCEPTED) {
+        Serial.printf("[DIAG] captured %s reason=%s\n", diagnostic::name(trigger), reason);
+        if (trigger == diagnostic::Trigger::GPX_ERROR &&
+            std::strcmp(reason, "recording_error_set") == 0 &&
+            diagnosticTimestampPending)
+            diagnosticTrackRecovery(diagnosticData.timestamp.rejected_seq);
+    } else if (result == diagnostic::TriggerResult::BUSY)
+        Serial.printf("[DIAG] ERROR capture queue full; lost %s reason=%s\n",
+                      diagnostic::name(trigger), reason);
+    else if (result == diagnostic::TriggerResult::INVALID)
+        Serial.println("[DIAG] ERROR invalid trigger");
+    else if (result == diagnostic::TriggerResult::LIMIT) {
+        static bool reported = false;
+        if (!reported) Serial.println("[DIAG] session capture limit reached");
+        reported = true;
+    }
+}
+
+void diagnosticRecordingState() {
+    if (recordingError != diagnosticLastRecordingError) {
+        diagnosticLastRecordingError = recordingError;
+        diagnosticTrigger(diagnostic::Trigger::GPX_ERROR,
+                          recordingError ? "recording_error_set" : "recording_error_cleared");
+    }
+}
+
+bool writeDiagnosticCapture(const diagnostic::Capture& capture) {
+    if (!sdReady || (!SD_MMC.exists("/logs") && !SD_MMC.mkdir("/logs"))) {
+        Serial.println("[DIAG] ERROR SD unavailable or cannot create /logs");
+        return false;
+    }
+    char path[48];
+    char temporaryPath[52];
+    char fullTemporaryPath[64];
+    int descriptor = -1;
+    while (diagnosticFileNumber <= 999999) {
+        std::snprintf(path, sizeof(path), "/logs/diag-%06u.jsonl", diagnosticFileNumber++);
+        if (SD_MMC.exists(path)) continue;
+        std::snprintf(temporaryPath, sizeof(temporaryPath), "%s.tmp", path);
+        std::snprintf(fullTemporaryPath, sizeof(fullTemporaryPath), "/sdcard%s", temporaryPath);
+        descriptor = open(fullTemporaryPath, O_WRONLY | O_CREAT | O_EXCL, 0666);
+        if (descriptor >= 0) break;
+        if (errno != EEXIST) {
+            Serial.printf("[DIAG] ERROR creating diagnostic file: %s\n", std::strerror(errno));
+            return false;
+        }
+    }
+    if (descriptor < 0) {
+        Serial.println("[DIAG] ERROR no diagnostic filenames available");
+        return false;
+    }
+    auto write = [descriptor](const char* data, size_t length) -> ssize_t {
+        ssize_t result;
+        do {
+            result = ::write(descriptor, data, length);
+        } while (result < 0 && errno == EINTR);
+        return result;
+    };
+    auto sync = [descriptor]() { return fsync(descriptor) == 0; };
+    auto fileSize = [descriptor](size_t& size) {
+        struct stat info;
+        if (fstat(descriptor, &info) != 0 || info.st_size < 0) return false;
+        size = static_cast<size_t>(info.st_size);
+        return true;
+    };
+    errno = 0;
+    const auto result = diagnostic::writeSyncedCapture(write, sync, fileSize, capture);
+    bool ok = result == diagnostic::WriteResult::OK;
+    if (!ok)
+        Serial.printf("[DIAG] ERROR aborted %s stage=%s errno=%d\n", temporaryPath,
+            result == diagnostic::WriteResult::WRITE_FAILED ? "serialize_or_write" :
+            result == diagnostic::WriteResult::SYNC_FAILED ? "sync" : "size_verification",
+            errno);
+    if (close(descriptor) != 0) {
+        Serial.printf("[DIAG] ERROR closing %s: %s\n", temporaryPath, std::strerror(errno));
+        ok = false;
+    }
+    if (ok && (SD_MMC.exists(path) || !SD_MMC.rename(temporaryPath, path))) {
+        Serial.printf("[DIAG] ERROR finalizing %s\n", path);
+        ok = false;
+    }
+    if (!ok) {
+        if (unlink(fullTemporaryPath) != 0)
+            Serial.printf("[DIAG] ERROR removing incomplete %s: %s\n",
+                          temporaryPath, std::strerror(errno));
+    } else {
+        diagnosticBindRecovery(capture, path);
+        Serial.printf("[DIAG] saved %s\n", path);
+    }
+    return ok;
+}
+
+void diagnosticComplete(diagnostic::Capture& capture) {
+    if (!diagnosticRing.complete(capture)) {
+        Serial.println("[DIAG] ERROR could not account for saved capture");
+        return;
+    }
+    if (diagnosticRing.limitReached()) {
+        while (auto* remaining = diagnosticRing.pending()) {
+            Serial.printf("[DIAG] capture discarded at session limit: %s\n",
+                          diagnostic::name(remaining->trigger));
+            const auto& timestamp = remaining->records[remaining->pre].timestamp;
+            if (remaining->trigger == diagnostic::Trigger::GPX_ERROR &&
+                std::strcmp(remaining->reason, "recording_error_set") == 0 &&
+                timestamp.recovery == diagnostic::TimestampRecovery::PENDING) {
+                for (auto& note : diagnosticRecoveryNotes)
+                    if (note.used && !note.path[0] && note.rejectedSeq == timestamp.rejected_seq)
+                        note.used = false;
+            }
+            remaining->used = false;
+        }
+    }
+}
+
+enum class DiagnosticAppendStatus { OK, RETRY, STOP };
+
+DiagnosticAppendStatus diagnosticAppendRecovery(const DiagnosticRecoveryNote& note) {
+    char fullPath[64], line[192];
+    std::snprintf(fullPath, sizeof(fullPath), "/sdcard%s", note.path);
+    const int length = diagnostic::formatRecoveryEvent(line, sizeof(line), note.rejectedSeq,
+                                                        note.state, note.eventMs, note.recoveredSeq);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(line)) {
+        Serial.println("[DIAG] ERROR formatting recovery event");
+        return DiagnosticAppendStatus::STOP;
+    }
+    const int descriptor = open(fullPath, O_WRONLY | O_APPEND);
+    if (descriptor < 0) {
+        Serial.printf("[DIAG] ERROR opening recovery log %s: %s\n", note.path, std::strerror(errno));
+        return DiagnosticAppendStatus::RETRY;
+    }
+    auto write = [descriptor](const char* data, size_t count) -> ssize_t {
+        ssize_t result;
+        do {
+            result = ::write(descriptor, data, count);
+        } while (result < 0 && errno == EINTR);
+        return result;
+    };
+    auto sync = [descriptor]() { return fsync(descriptor) == 0; };
+    auto fileSize = [descriptor](size_t& size) {
+        struct stat info;
+        if (fstat(descriptor, &info) != 0 || info.st_size < 0) return false;
+        size = static_cast<size_t>(info.st_size);
+        return true;
+    };
+    auto rollback = [descriptor](size_t size) {
+        return ftruncate(descriptor, static_cast<off_t>(size)) == 0;
+    };
+    const auto result = diagnostic::appendSynced(write, sync, fileSize, rollback,
+                                                  line, static_cast<size_t>(length));
+    bool ok = result == diagnostic::AppendResult::OK;
+    if (result == diagnostic::AppendResult::ROLLBACK_FAILED)
+        Serial.printf("[DIAG] ERROR recovery rollback failed; log may contain a partial line: %s\n", note.path);
+    else if (!ok)
+        Serial.printf("[DIAG] ERROR appending recovery event to %s stage=%u\n",
+                      note.path, static_cast<unsigned>(result));
+    if (close(descriptor) != 0) {
+        Serial.printf("[DIAG] ERROR closing recovery log %s; retry may duplicate event\n", note.path);
+        ok = false;
+    }
+    if (result == diagnostic::AppendResult::ROLLBACK_FAILED ||
+        result == diagnostic::AppendResult::ORIGINAL_INVALID)
+        return DiagnosticAppendStatus::STOP;
+    return ok ? DiagnosticAppendStatus::OK : DiagnosticAppendStatus::RETRY;
+}
+
+bool diagnosticPollRecovery() {
+    const uint32_t now = millis();
+    for (auto& note : diagnosticRecoveryNotes) {
+        if (!note.used || note.stopped || !note.path[0] || note.state == note.written ||
+            (note.retryPending && now - note.lastFailureMs < diagnostic::kCooldownMs)) continue;
+        const auto result = diagnosticAppendRecovery(note);
+        if (result == DiagnosticAppendStatus::OK) {
+            note.written = note.state;
+            note.retryPending = false;
+            if (note.state != diagnostic::TimestampRecovery::BUFFERED) note.used = false;
+        } else if (result == DiagnosticAppendStatus::RETRY) {
+            note.retryPending = true;
+            note.lastFailureMs = millis();
+            Serial.println("[DIAG] recovery event retained; retry in 30 seconds");
+        } else {
+            note.stopped = true;
+            Serial.println("[DIAG] ERROR recovery event not written; further retries stopped");
+        }
+        diagnosticSkipTouchGap = true;
+        return true;
+    }
+    return false;
+}
+
+void diagnosticPoll() {
+    const uint32_t now = millis();
+    diagnosticRecordingState();
+    if (diagnosticSeenFix && !diagnosticGpsStalled &&
+        now - diagnosticLastFixMs >= diagnostic::kGpsStallMs) {
+        diagnosticGpsStalled = true;
+        diagnosticTrigger(diagnostic::Trigger::GPS_STALL, "valid_fix_gap");
+    } else if (!diagnosticSeenFix && diagnosticNoFix && !diagnosticGpsStalled &&
+               now - diagnosticNoFixSinceMs >= diagnostic::kGpsStallMs) {
+        diagnosticGpsStalled = true;
+        diagnosticTrigger(diagnostic::Trigger::GPS_STALL, "initial_no_fix");
+    }
+    if (diagnosticSeenPacket && !diagnosticUdpStalled &&
+        now - diagnosticLastPacketMs >= diagnostic::kUdpStallMs) {
+        diagnosticUdpStalled = true;
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "stream_gap");
+    }
+    if (now - diagnosticLastSampleMs >= diagnostic::kSampleMs) {
+        diagnosticLastSampleMs = now;
+        diagnosticRing.sample(diagnosticSnapshot());
+    }
+    if (auto* capture = diagnosticRing.ready();
+        capture && (!diagnosticWriteRetryPending ||
+                    now - diagnosticLastWriteFailureMs >= diagnostic::kCooldownMs)) {
+        if (writeDiagnosticCapture(*capture)) {
+            diagnosticComplete(*capture);
+            diagnosticWriteRetryPending = false;
+        } else {
+            diagnosticWriteRetryPending = true;
+            diagnosticLastWriteFailureMs = millis();
+            Serial.println("[DIAG] retaining capture; retry in 30 seconds");
+        }
+        diagnosticSkipTouchGap = true;
+    }
+    diagnosticPollRecovery();
+}
 
 void reportBootError(const char* message) {
     bootFailed = true;
@@ -507,20 +832,22 @@ rtc_clock::Status readRtcClock(char (&label)[6]) {
     return rtc_clock::decode(registers, label);
 }
 
-rtc_clock::Status readRtcEpoch(double& utcEpoch) {
+rtc_clock::Status readRtcEpoch(double& utcEpoch, uint8_t (&registers)[11], bool& hasRaw) {
+    hasRaw = false;
     Wire.beginTransmission(kRtcAddress);
     Wire.write(0x00);
     if (Wire.endTransmission(false) != 0) return rtc_clock::Status::IO_ERROR;
-    uint8_t registers[11];
     if (Wire.requestFrom(kRtcAddress, sizeof(registers), true) != sizeof(registers))
         return rtc_clock::Status::IO_ERROR;
     for (uint8_t& value : registers) value = static_cast<uint8_t>(Wire.read());
+    hasRaw = true;
     return rtc_clock::decodeEpoch(registers, NAV_RTC_UTC_OFFSET_MINUTES, utcEpoch);
 }
 
 void pollBattery() {
     const uint32_t now = millis();
     if (batteryPolled && now - lastBatteryPollMs < kBatteryPollMs) return;
+    const bool hadBattery = batteryPolled;
     lastBatteryPollMs = now;
     batteryPolled = true;
     uint8_t chip = 0, status1 = 0, status2 = 0, percent = 0;
@@ -545,11 +872,24 @@ void pollBattery() {
                       next.charger_known ? (next.charging ? "yes" : "no") : "unknown");
         first = false;
     }
+    const battery_status::Reading previous = battery;
+    const core::PowerLevel previousPower = state.power_level;
     battery = next;
     if (state.power_level != core::PowerLevel::SAFE_MODE)
         state.power_level = battery_status::lowPower(
             state.power_level == core::PowerLevel::LOW_POWER, battery)
             ? core::PowerLevel::LOW_POWER : core::PowerLevel::NORMAL;
+    if (hadBattery && previous.status == battery_status::Status::OK &&
+        next.status == battery_status::Status::OK &&
+        previous.percent - next.percent >= diagnostic::kBatteryDropPct)
+        diagnosticTrigger(diagnostic::Trigger::BATT_LOW, "battery_drop_5pct");
+    else if (previousPower != state.power_level)
+        diagnosticTrigger(diagnostic::Trigger::BATT_LOW, "power_level_change");
+    else if (hadBattery && previous.status == battery_status::Status::OK &&
+             next.status != previous.status &&
+             (!next.charger_known || !previous.charger_known ||
+              previous.charger_connected == next.charger_connected))
+        diagnosticTrigger(diagnostic::Trigger::BATT_LOW, "battery_status_change");
 }
 
 void drawClock(const std::string& label) {
@@ -855,16 +1195,30 @@ void finishRun() {
     runActive = false;
 }
 
-void failRecording(const char* message) {
+void failRecording(const char* message, bool sdFailure = false) {
     Serial.printf("[GPX] ERROR %s\n", message);
-    if (!gpxWriter.close()) Serial.println("[GPX] ERROR closing file");
+    if (!gpxWriter.close()) {
+        Serial.println("[GPX] ERROR closing file");
+        sdFailure = true;
+    }
     if (recordingPath[0]) {
         if (!SD_MMC.remove(recordingPath) && SD_MMC.exists(recordingPath))
             Serial.printf("[GPX] ERROR removing incomplete file %s\n", recordingPath);
         recordingPath[0] = '\0';
     }
     recordingActive = false;
+    if (diagnosticTimestampPending) {
+        diagnosticRecoveryChanged(diagnostic::TimestampRecovery::ENDED);
+        diagnosticTimestampPending = false;
+    } else if (diagnosticData.timestamp.recovery == diagnostic::TimestampRecovery::BUFFERED)
+        diagnosticRecoveryChanged(diagnostic::TimestampRecovery::SAVE_FAILED);
     recordingError = true;
+    if (sdFailure) {
+        diagnosticData.sd_write_error = true;
+        diagnosticData.sd_write_status = 0;
+        diagnosticTrigger(diagnostic::Trigger::GPX_ERROR, "sd_write_or_sync_failed");
+    }
+    diagnosticRecordingState();
     recordedTrack.clear();
     state.stop_recording();
 }
@@ -877,7 +1231,7 @@ void syncRecording() {
                 Serial.println("[GPX] No GPS points; nothing to save");
             } else {
                 if (!SD_MMC.exists("/recordings") && !SD_MMC.mkdir("/recordings")) {
-                    failRecording("cannot create recordings directory");
+                    failRecording("cannot create recordings directory", true);
                     return;
                 }
                 char fullPath[80];
@@ -898,7 +1252,7 @@ void syncRecording() {
                     }
                     if (errno != EEXIST) {
                         Serial.printf("[GPX] ERROR opening file: %s\n", std::strerror(errno));
-                        failRecording("cannot create GPX file");
+                        failRecording("cannot create GPX file", true);
                         return;
                     }
                 }
@@ -915,18 +1269,26 @@ void syncRecording() {
                     gpxWriter.close();
                 }
                 if (!writeOk) {
-                    failRecording("cannot write GPX file");
+                    failRecording("cannot write GPX file", true);
                     return;
                 }
                 if (SD_MMC.exists(candidatePath) || !SD_MMC.rename(recordingPath, candidatePath)) {
-                    failRecording("cannot finalize GPX file");
+                    failRecording("cannot finalize GPX file", true);
                     return;
                 }
                 Serial.printf("[GPX] Saved %s (%u points)\n",
                     candidatePath, static_cast<unsigned>(recordedTrack.size()));
+                if (diagnosticData.timestamp.recovery == diagnostic::TimestampRecovery::BUFFERED)
+                    diagnosticRecoveryChanged(diagnostic::TimestampRecovery::SAVED);
+                diagnosticData.sd_write_error = false;
+                diagnosticData.sd_write_status = 1;
                 recordingPath[0] = '\0';
             }
             recordedTrack.clear();
+            if (diagnosticTimestampPending) {
+                diagnosticRecoveryChanged(diagnostic::TimestampRecovery::ENDED);
+                diagnosticTimestampPending = false;
+            }
         }
         return;
     }
@@ -934,6 +1296,7 @@ void syncRecording() {
         recordedTrack.clear();
         recordingActive = true;
         recordingError = false;
+        diagnosticRecordingState();
         Serial.println("[GPX] Buffering GPS points in PSRAM");
     }
 }
@@ -961,6 +1324,15 @@ void enterSoftwareOff(const char* reason) {
     delay(kShutdownNoticeMs);
     state.stop_recording();
     syncRecording();
+    while (auto* capture = diagnosticRing.pending()) {
+        if (!writeDiagnosticCapture(*capture)) {
+            Serial.println("[DIAG] ERROR pending captures lost on shutdown");
+            break;
+        }
+        diagnosticComplete(*capture);
+        diagnosticSkipTouchGap = true;
+    }
+    while (diagnosticPollRecovery()) {}
     if (state.state != core::SystemState::POWER_OFF &&
         !state.transition_to(core::SystemState::POWER_OFF, reason)) {
         Serial.println("[PWR] ERROR shutdown transition rejected");
@@ -991,14 +1363,40 @@ void wakeSoftwareOff() {
                   static_cast<unsigned long>(millis()));
 }
 
+void diagnosticUdpRejection(diagnostic::UdpReason reason, int length, int received,
+                            const char* data) {
+    diagnostic::UdpRejection& rejection = diagnosticData.udp_rejection;
+    rejection = diagnostic::UdpRejection{};
+    rejection.reason = reason;
+    rejection.ms = millis();
+    rejection.length = length;
+    rejection.received = received;
+    rejection.local_seq_candidate = static_cast<uint32_t>(gpsSequence + 1);
+    if (data && received >= 6 && data[0] == '$') {
+        bool valid = true;
+        for (int i = 1; i <= 5; ++i)
+            if (!((data[i] >= 'A' && data[i] <= 'Z') ||
+                  (data[i] >= '0' && data[i] <= '9'))) valid = false;
+        if (valid) std::memcpy(rejection.header, data + 1, 5);
+    }
+}
+
 void acceptGpsPacket() {
     const int packetLength = gpsUdp.parsePacket();
     if (packetLength <= 0) return;
+    if (diagnosticSeenPacket && !diagnosticUdpStalled &&
+        millis() - diagnosticLastPacketMs >= diagnostic::kUdpStallMs)
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "stream_gap");
+    diagnosticSeenPacket = true;
+    diagnosticLastPacketMs = millis();
+    diagnosticUdpStalled = false;
     const uint32_t started = micros();
     char buffer[2049];
     if (packetLength > 2048) {
         while (gpsUdp.available()) gpsUdp.read();
         ++rejectedGps;
+        diagnosticUdpRejection(diagnostic::UdpReason::OVERSIZE, packetLength, -1, nullptr);
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "oversize_datagram");
         Serial.println("[UDP] ERROR GPS datagram exceeds 2048 bytes");
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
@@ -1006,13 +1404,29 @@ void acceptGpsPacket() {
     const int received = gpsUdp.read(buffer, packetLength);
     if (received != packetLength) {
         ++rejectedGps;
+        diagnosticUdpRejection(diagnostic::UdpReason::INCOMPLETE, packetLength, received,
+                               received > 0 ? buffer : nullptr);
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "incomplete_datagram");
         Serial.println("[UDP] ERROR incomplete GPS datagram");
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
     }
+    diagnosticData.nmea_type[0] = '\0';
+    if (received >= 6 && buffer[0] == '$') {
+        bool validType = true;
+        for (int i = 1; i <= 5; ++i)
+            if (!((buffer[i] >= 'A' && buffer[i] <= 'Z') ||
+                  (buffer[i] >= '0' && buffer[i] <= '9'))) validType = false;
+        if (validType) {
+            std::memcpy(diagnosticData.nmea_type, buffer + 1, 5);
+            diagnosticData.nmea_type[5] = '\0';
+        }
+    }
     std::string error;
     core::UdpIngressResult result;
     if (gpsSequence >= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        diagnosticUdpRejection(diagnostic::UdpReason::SEQUENCE_EXHAUSTED, packetLength,
+                               received, buffer);
         Serial.println("[UDP] ERROR GPS sequence exhausted");
         return;
     }
@@ -1020,6 +1434,8 @@ void acceptGpsPacket() {
     if (!gpsIngress.parse(std::string(buffer, received), static_cast<int>(gpsSequence + 1),
                           timestamp, result, error)) {
         ++rejectedGps;
+        diagnosticUdpRejection(diagnostic::udpReason(error.c_str()), packetLength, received, buffer);
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "rejected_datagram");
         Serial.printf("[UDP] REJECT GPS: %s\n", error.c_str());
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
@@ -1030,24 +1446,58 @@ void acceptGpsPacket() {
     }
     ++gpsSequence;
     if (!result.gps_sample->valid) {
+        if (!diagnosticNoFix) diagnosticNoFixSinceMs = millis();
+        diagnosticNoFix = true;
+        diagnosticData.have_fix = false;
         pendingGps.clear();
         Serial.println("[UDP] GPS reports no fix");
         if (runActive) taskMetrics[UDP_TASK].add(micros() - started);
         return;
     }
+    const uint32_t fixNow = millis();
+    if (diagnosticSeenFix && !diagnosticGpsStalled &&
+        fixNow - diagnosticLastFixMs >= diagnostic::kGpsStallMs)
+        diagnosticTrigger(diagnostic::Trigger::GPS_STALL, "valid_fix_gap");
+    else if (!diagnosticSeenFix && diagnosticNoFix && !diagnosticGpsStalled &&
+             fixNow - diagnosticNoFixSinceMs >= diagnostic::kGpsStallMs)
+        diagnosticTrigger(diagnostic::Trigger::GPS_STALL, "initial_no_fix");
+    const auto& fix = *result.gps_sample;
+    diagnosticLastFixMs = fixNow;
+    diagnosticSeenFix = true;
+    diagnosticNoFix = false;
+    diagnosticGpsStalled = false;
+    diagnosticData.have_fix = true;
+    diagnosticData.lat = fix.lat;
+    diagnosticData.lon = fix.lon;
+    diagnosticData.raw_bearing_deg = fix.bearing_deg;
+    diagnosticData.speed_kmh = fix.speed_mps * 3.6;
+    if (diagnosticHaveBearing && diagnostic::headingJump(
+            fix.bearing_deg - diagnosticPreviousBearing, fix.speed_mps * 3.6,
+            fixNow - diagnosticPreviousBearingMs, diagnostic::kRawJumpDeg))
+        diagnosticTrigger(diagnostic::Trigger::HEADING_JUMP, "raw_bearing_delta");
+    diagnosticPreviousBearing = fix.bearing_deg;
+    diagnosticPreviousBearingMs = fixNow;
+    diagnosticHaveBearing = true;
     beginRun();
     lastGpsMs = millis();
     pendingGps.push_back(*result.gps_sample);
+    if (pendingGps.size() >= diagnostic::kBacklogLimit)
+        diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "gps_backlog");
     if (nav_recording::acceptsFix(state)) {
         if (!recordingActive) {
             recordedTrack.clear();
             recordingActive = true;
             recordingError = false;
+            diagnosticRecordingState();
         }
         double utcEpoch = 0;
-        const bool hasUtc = result.gps_sample->utc_epoch_sec
+        uint8_t rtcRegisters[11] = {};
+        bool hasRtcRaw = false;
+        rtc_clock::Status rtcStatus = rtc_clock::Status::IO_ERROR;
+        const bool hasGpsUtc = result.gps_sample->utc_epoch_sec.has_value();
+        const bool hasUtc = hasGpsUtc
             ? (utcEpoch = *result.gps_sample->utc_epoch_sec, true)
-            : readRtcEpoch(utcEpoch) == rtc_clock::Status::OK;
+            : ((rtcStatus = readRtcEpoch(utcEpoch, rtcRegisters, hasRtcRaw)) == rtc_clock::Status::OK);
         const nav_recording::TrackPoint point{
             result.gps_sample->lat, result.gps_sample->lon,
             result.gps_sample->altitude_available ? result.gps_sample->alt_m :
@@ -1057,12 +1507,49 @@ void acceptGpsPacket() {
                 std::floor(recordedTrack[recordedTrack.size() - 1].utc_epoch_sec * 1000.0);
         if (!hasUtc || !std::isfinite(utcEpoch) || utcEpoch < 0 ||
             utcEpoch >= 4102444800.0 || !monotonic) {
+            if (!diagnosticTimestampPending) {
+                diagnostic::TimestampInfo info;
+                info.source = hasGpsUtc ? diagnostic::TimestampSource::GPS : diagnostic::TimestampSource::RTC;
+                info.check = diagnostic::timestampCheck(hasUtc, utcEpoch, recordedTrack.size() != 0,
+                    recordedTrack.size() ? recordedTrack[recordedTrack.size() - 1].utc_epoch_sec : 0);
+                info.recovery = diagnostic::TimestampRecovery::PENDING;
+                info.rtc_status = hasGpsUtc ? -1 : static_cast<int>(rtcStatus);
+                info.rejected_ms = millis();
+                info.rejected_seq = static_cast<uint32_t>(result.gps_sample->seq);
+                info.rejection_count = 1;
+                info.first_point = recordedTrack.size() == 0;
+                info.has_gps = hasGpsUtc;
+                if (hasGpsUtc) info.gps_epoch = *result.gps_sample->utc_epoch_sec;
+                info.has_selected = hasUtc;
+                info.selected_epoch = utcEpoch;
+                info.has_previous = recordedTrack.size() != 0;
+                if (info.has_previous) info.previous_epoch = recordedTrack[recordedTrack.size() - 1].utc_epoch_sec;
+                if (info.has_previous && hasUtc) info.delta_ms = (utcEpoch - info.previous_epoch) * 1000.0;
+                info.ingress_seconds = result.gps_sample->timestamp_sec;
+                diagnostic::extractRawTimes(buffer, static_cast<size_t>(received), info);
+                info.has_rtc_raw = hasRtcRaw;
+                if (hasRtcRaw)
+                    diagnostic::hexField(info.rtc_raw_hex, sizeof(info.rtc_raw_hex),
+                        reinterpret_cast<const char*>(rtcRegisters), sizeof(rtcRegisters), info.raw_truncated);
+                diagnosticData.timestamp = info;
+                diagnosticTimestampPending = true;
+            } else {
+                ++diagnosticData.timestamp.rejection_count;
+            }
             recordingError = true;
+            diagnosticRecordingState();
             Serial.println("[GPX] ERROR rejecting point: missing or non-monotonic UTC timestamp");
         } else if (!recordedTrack.reservePoint()) {
             failRecording("insufficient PSRAM for recorded trail");
         } else {
             recordedTrack.appendReserved(point);
+            if (diagnosticTimestampPending) {
+                diagnosticData.timestamp.recovered_ms = millis();
+                diagnosticData.timestamp.recovered_seq = static_cast<uint32_t>(result.gps_sample->seq);
+                diagnosticRecoveryChanged(diagnostic::TimestampRecovery::BUFFERED);
+                diagnosticTimestampPending = false;
+                Serial.println("[DIAG] timestamp rejection recovered; later point buffered");
+            }
         }
     }
     state.handle_event("GPS_FIX", nullptr, result.gps_sample->seq);
@@ -1092,12 +1579,13 @@ bool readTouch(uint16_t& x, uint16_t& y, bool& pressed) {
     return true;
 }
 
-void handleTap(int x, int y) {
+nav_ui::TapResult handleTap(int x, int y) {
     const nav_ui::TapResult result = nav_ui::handleTap(state, menuSelection, currentPage, x, y);
     if (result == nav_ui::TapResult::SETTINGS_NO_OP)
         Serial.println("[INPUT] Settings is not yet available");
     else if (result == nav_ui::TapResult::REJECTED)
         Serial.println("[INPUT] Touch control rejected");
+    return result;
 }
 
 bool readPowerRegister(uint8_t reg, uint8_t& value) {
@@ -1119,8 +1607,19 @@ bool writePowerRegister(uint8_t reg, uint8_t value) {
 }
 
 void pollButtons(uint32_t now) {
-    buttons.update(nav_ui::Button::TOP, digitalRead(kBootButtonPin) == LOW,
-                   now, state, menuSelection);
+    static bool topDown = false;
+    static uint32_t topStarted = 0;
+    const bool topPressed = digitalRead(kBootButtonPin) == LOW;
+    if (topPressed && !topDown) topStarted = now;
+    const bool topHandled = buttons.update(nav_ui::Button::TOP, topPressed,
+                                           now, state, menuSelection);
+    if (!topPressed && topDown && now - topStarted >= 50 && now - topStarted <= 499 &&
+        !topHandled && (state.state == core::SystemState::MAIN_MENU ||
+                        state.state == core::SystemState::NAV_RECORDING)) {
+        diagnosticData.gesture_ms = now - topStarted;
+        diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "top_button_unresponsive");
+    }
+    topDown = topPressed;
     if (!powerButtonReady) {
         if (now - lastPowerInitMs < 1000) return;
         lastPowerInitMs = now;
@@ -1153,6 +1652,7 @@ void pollButtons(uint32_t now) {
         powerButtonReady = false;
         powerButtonPressed = false;
         buttons.cancel(nav_ui::Button::BOTTOM);
+        diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "power_button_io_error");
         return;
     }
     const uint8_t edges = status & kPowerKeyEdges;
@@ -1160,6 +1660,7 @@ void pollButtons(uint32_t now) {
         Serial.println("[BUTTON] PWR edges missed; press discarded");
         powerButtonPressed = false;
         buttons.cancel(nav_ui::Button::BOTTOM);
+        diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "power_button_edges_missed");
         return;
     }
     if (edges & 0x02) powerButtonPressed = true;
@@ -1175,19 +1676,27 @@ void pollTouchAndSerial() {
     const uint32_t started = micros();
     if (millis() - lastTouchPollMs >= kTouchPollMs) {
         const uint32_t now = millis();
-        if (lastTouchPollMs != 0)
-            maxTouchGapMs = std::max(maxTouchGapMs, now - lastTouchPollMs);
+        if (lastTouchPollMs != 0 && !diagnosticSkipTouchGap) {
+            const uint32_t gap = now - lastTouchPollMs;
+            maxTouchGapMs = std::max(maxTouchGapMs, gap);
+            diagnosticData.touch_gap_ms = maxTouchGapMs;
+            if (!softwareOffActive && gap >= diagnostic::kTouchGapMs)
+                diagnosticTrigger(diagnostic::Trigger::UI_FREEZE, "touch_poll_gap");
+        }
+        diagnosticSkipTouchGap = false;
         lastTouchPollMs = now;
         pollButtons(lastTouchPollMs);
         uint16_t x = 0, y = 0;
         bool pressed = false;
         if (!softwareOffActive && state.state != core::SystemState::POWER_OFF &&
             readTouch(x, y, pressed)) {
+            diagnosticTouchErrors = 0;
             if (!pressed) {
                 if (havePreviousTouch && !touchLongTriggered) {
                     const int dx = static_cast<int>(previousTouchX) - touchStartX;
                     const int dy = static_cast<int>(previousTouchY) - touchStartY;
                     const uint32_t duration = millis() - touchStartedMs;
+                    bool action = false;
                     if (state.state == core::SystemState::MAIN_MENU &&
                         std::max(std::abs(dx), std::abs(dy)) >= 40) {
                         const char* cards[] = {"NAVIGATION", "BATTERY", "BRIGHTNESS", "SETTINGS"};
@@ -1198,6 +1707,7 @@ void pollTouchAndSerial() {
                             col = std::max(0, std::min(1, col + (dx > 0 ? 1 : -1)));
                         else row = std::max(0, std::min(1, row + (dy > 0 ? 1 : -1)));
                         menuSelection = cards[row * 2 + col];
+                        action = true;
                     } else if (state.state == core::SystemState::NAV_RECORDING &&
                                !touchOnControl && duration <= 600 && std::abs(dy) >= 60 &&
                                std::abs(dy) * 5 > std::abs(dx) * 6 &&
@@ -1208,7 +1718,19 @@ void pollTouchAndSerial() {
                             state.pan_active = touchStartPanActive;
                             currentPage = "STATS";
                         } else currentPage = "MAP";
-                    } else if (!touchMoved) handleTap(touchStartX, touchStartY);
+                        action = true;
+                    } else if (!touchMoved) {
+                        const nav_ui::TapResult result = handleTap(touchStartX, touchStartY);
+                        action = result == nav_ui::TapResult::HANDLED;
+                        diagnosticData.gesture_ms = duration;
+                        if (result == nav_ui::TapResult::REJECTED ||
+                            (touchOnControl && result == nav_ui::TapResult::IGNORED))
+                            diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY,
+                                              "touch_control_unresponsive");
+                    }
+                    diagnosticData.gesture_ms = duration;
+                    if (action && duration > diagnostic::kSlowTapMs && !diagnosticTouchReported)
+                        diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "slow_touch_action");
                 }
                 havePreviousTouch = false;
             } else if (!havePreviousTouch) {
@@ -1217,6 +1739,7 @@ void pollTouchAndSerial() {
                 touchMoved = false;
                 touchLongTriggered = false;
                 touchPanStarted = false;
+                diagnosticTouchReported = false;
                 touchStartedMs = millis();
                 touchStartPan = state.pan_offset_px;
                 touchStartPanActive = state.pan_active;
@@ -1232,6 +1755,9 @@ void pollTouchAndSerial() {
                     millis() - touchStartedMs >= 1000) {
                     state.stop_recording();
                     touchLongTriggered = true;
+                    diagnosticData.gesture_ms = millis() - touchStartedMs;
+                    if (diagnosticData.gesture_ms > diagnostic::kSlowLongPressMs)
+                        diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "slow_long_press");
                 }
                 std::vector<double> delta{
                     static_cast<double>(x) - (touchPanStarted ? previousTouchX : touchStartX),
@@ -1239,8 +1765,21 @@ void pollTouchAndSerial() {
                 if (touchMoved && !touchOnControl && currentPage == "MAP" &&
                     state.state == core::SystemState::NAV_RECORDING &&
                     (delta[0] != 0.0 || delta[1] != 0.0)) {
-                    if (state.handle_event("PAN", &delta)) touchPanStarted = true;
+                    if (state.handle_event("PAN", &delta)) {
+                        if (!touchPanStarted) {
+                            diagnosticData.gesture_ms = millis() - touchStartedMs;
+                            if (diagnosticData.gesture_ms > diagnostic::kSlowPanMs)
+                                diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "slow_pan");
+                        }
+                        touchPanStarted = true;
+                    }
                     else Serial.println("[TOUCH] Pan rejected");
+                }
+                if (touchOnControl && !touchLongTriggered && !diagnosticTouchReported &&
+                    millis() - touchStartedMs >= diagnostic::kHeldControlMs) {
+                    diagnosticTouchReported = true;
+                    diagnosticData.gesture_ms = millis() - touchStartedMs;
+                    diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "touch_control_held");
                 }
             }
             if (pressed) {
@@ -1248,6 +1787,9 @@ void pollTouchAndSerial() {
                 previousTouchY = y;
                 havePreviousTouch = true;
             }
+        } else if (!softwareOffActive && state.state != core::SystemState::POWER_OFF) {
+            if (++diagnosticTouchErrors == 3)
+                diagnosticTrigger(diagnostic::Trigger::TOUCH_GESTURE_LATENCY, "touch_read_failed");
         }
     }
 
@@ -1363,6 +1905,18 @@ void runNavigationTick() {
     input.pan_offset_px = state.pan_offset_px;
     input.viewport_width = kWidth;
     const core::NavSolution solution = navigation.step(input);
+    diagnosticData.gps_status = static_cast<int>(solution.gps_status);
+    diagnosticData.heading_deg = solution.heading_deg;
+    diagnosticData.speed_kmh = solution.speed_kmh;
+    if (!input.gps_samples.empty()) {
+        if (diagnosticHaveHeading && diagnostic::headingJump(
+                solution.heading_deg - diagnosticPreviousHeading, solution.speed_kmh,
+                now - diagnosticPreviousHeadingMs, diagnostic::kDisplayedJumpDeg))
+            diagnosticTrigger(diagnostic::Trigger::HEADING_JUMP, "displayed_heading_delta");
+        diagnosticPreviousHeading = solution.heading_deg;
+        diagnosticPreviousHeadingMs = now;
+        diagnosticHaveHeading = true;
+    }
     const uint32_t navElapsed = micros() - started;
     if (runActive) taskMetrics[NAV_TASK].add(navElapsed);
 
@@ -1386,7 +1940,11 @@ void runNavigationTick() {
         panel->draw16bitRGBBitmap(0, y, framebuffer + y * kWidth, kWidth, rows);
         pollTouchAndSerial();
     }
-    if (runActive) taskMetrics[RENDER_TASK].add(micros() - renderStarted);
+    const uint32_t renderElapsed = micros() - renderStarted;
+    diagnosticData.render_ms = renderElapsed / 1000;
+    if (diagnosticData.render_ms >= kNavTickMs)
+        diagnosticTrigger(diagnostic::Trigger::UI_FREEZE, "render_tick_budget");
+    if (runActive) taskMetrics[RENDER_TASK].add(renderElapsed);
     if (state.state == core::SystemState::NAV_RECORDING &&
         currentPage == "MAP" && uncoveredPixels)
         Serial.printf("[RENDER] uncovered_pixels=%lu\n",
@@ -1501,6 +2059,7 @@ void loop() {
 
     const uint32_t now = millis();
     if (now - lastNavMs >= kNavTickMs) runNavigationTick();
+    diagnosticPoll();
     if (runActive && static_cast<uint32_t>(now - lastGpsMs) >= kRunIdleMs)
         finishRun();
     if (now - lastStatusMs >= 5000) {
@@ -1525,6 +2084,7 @@ void loop() {
             static_cast<unsigned long long>(tileCache.evictions),
             static_cast<unsigned long>(uncoveredPixels));
         maxTouchGapMs = 0;
+        diagnosticData.touch_gap_ms = 0;
     }
     delay(1);
 }
