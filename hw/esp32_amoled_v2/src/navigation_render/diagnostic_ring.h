@@ -63,6 +63,17 @@ enum class TimestampSource : uint8_t { NONE, GPS, RTC };
 enum class TimestampCheck : uint8_t { NONE, MISSING, NONFINITE, EPOCH_RANGE, NON_MONOTONIC };
 enum class TimestampRecovery : uint8_t { NONE, PENDING, BUFFERED, SAVED, ENDED, SAVE_FAILED };
 
+inline const char* timestampCheckName(TimestampCheck check) {
+    switch (check) {
+        case TimestampCheck::NONE: return "none";
+        case TimestampCheck::MISSING: return "missing";
+        case TimestampCheck::NONFINITE: return "nonfinite";
+        case TimestampCheck::EPOCH_RANGE: return "out of range";
+        case TimestampCheck::NON_MONOTONIC: return "non-monotonic";
+    }
+    return "unknown";
+}
+
 inline TimestampCheck timestampCheck(bool available, double epoch, bool hasPrevious,
                                      double previous) {
     if (!available) return TimestampCheck::MISSING;

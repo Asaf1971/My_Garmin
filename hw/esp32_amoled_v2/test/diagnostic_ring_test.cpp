@@ -26,6 +26,10 @@ int main(int argc, char** argv) {
     assert(timestampCheck(true, 4102444800.0, false, 0) == TimestampCheck::EPOCH_RANGE);
     assert(timestampCheck(true, 10.0009, true, 10.0001) == TimestampCheck::NON_MONOTONIC);
     assert(timestampCheck(true, 10.001, true, 10.0001) == TimestampCheck::NONE);
+    assert(std::strcmp(timestampCheckName(TimestampCheck::MISSING), "missing") == 0);
+    assert(std::strcmp(timestampCheckName(TimestampCheck::NONFINITE), "nonfinite") == 0);
+    assert(std::strcmp(timestampCheckName(TimestampCheck::EPOCH_RANGE), "out of range") == 0);
+    assert(std::strcmp(timestampCheckName(TimestampCheck::NON_MONOTONIC), "non-monotonic") == 0);
     assert(udpReason("NMEA checksum mismatch") == UdpReason::CHECKSUM_MISMATCH);
     assert(udpReason("Invalid RMC date") == UdpReason::INVALID_DATE);
     assert(udpReason("Invalid GGA fields") == UdpReason::INVALID_FIELDS);

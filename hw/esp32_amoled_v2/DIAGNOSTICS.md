@@ -10,7 +10,7 @@ work.
 
 | Trigger | Measured Signal | Threshold (code-aligned) | Window / Cooldown | Pre/Post Samples | Notes / False-Positive Guard |
 |---|---|---|---|---|---|
-| GPX_ERROR | recordingError transition; GPX SD create/write/sync/close/rename failure | Any change or failure | Immediate / 30 s | 18 / 10 | Does not change error clearing; error persistence requires working SD. |
+| GPX_ERROR | recordingError transition; GPX SD create/write/sync/close/rename failure | Any change or failure | Immediate / 30 s | 18 / 10 | Captures error transitions independently of clearing; capture persistence requires working SD. |
 | GPS_STALL | Time since valid GPS fix, or initial invalid-fix reports | >= 3000 ms | After first fix or no-fix report / 30 s | 18 / 10 | One event per gap; a deliberately stopped stream also qualifies. |
 | UDP_STALL | Packet gap, rejected/incomplete/oversize datagram, pendingGps | >= 1500 ms, any rejection, or backlog >= 4 | After first packet for gaps / 30 s | 18 / 10 | Stream is nominally 2 Hz; intentional stop can trigger. NMEA has no transport sequence, so unseen network drops cannot be counted. |
 | UI_FREEZE | Frame render/flush time; maximum touch poll gap | >= 250 ms render or >= 100 ms touch gap | Per frame/poll / 30 s | 18 / 10 | 250 ms is the navigation tick; 100 ms is 10 touch polls. Diagnostic SD write's following poll gap is excluded. |

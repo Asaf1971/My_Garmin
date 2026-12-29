@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../hybrid_amoled/geometry.h"
+#include "nav_core.h"
 #include "state_machine.h"
 
 #include <cmath>
@@ -52,9 +53,28 @@ public:
         return true;
     }
 
-    void appendReserved(const TrackPoint& point) { points_[size_++] = point; }
-    void clear() { size_ = 0; }
+    void appendReserved(const TrackPoint& point) {
+        if (size_ != 0)
+            distance_km_ += core::haversine_distance_m(
+                points_[size_ - 1].lat, points_[size_ - 1].lon, point.lat, point.lon) / 1000.0;
+        if (std::isfinite(point.alt_m)) {
+            if (has_altitude_ && point.alt_m > last_altitude_m_)
+                elev_gain_m_ += point.alt_m - last_altitude_m_;
+            last_altitude_m_ = point.alt_m;
+            has_altitude_ = true;
+        }
+        points_[size_++] = point;
+    }
+    void clear() {
+        size_ = 0;
+        distance_km_ = 0.0;
+        elev_gain_m_ = 0.0;
+        last_altitude_m_ = 0.0;
+        has_altitude_ = false;
+    }
     size_t size() const { return size_; }
+    double distanceKm() const { return distance_km_; }
+    double elevationGainM() const { return elev_gain_m_; }
     const TrackPoint& operator[](size_t index) const { return points_[index]; }
 
 private:
@@ -63,6 +83,10 @@ private:
     TrackPoint* points_ = nullptr;
     size_t size_ = 0;
     size_t capacity_ = 0;
+    double distance_km_ = 0.0;
+    double elev_gain_m_ = 0.0;
+    double last_altitude_m_ = 0.0;
+    bool has_altitude_ = false;
 };
 
 inline hybrid_map::Point projectPoint(const TrackPoint& point, int zoom,
@@ -105,8 +129,9 @@ public:
     explicit GpxWriter(Sync sync) : sync_(sync) {}
 
     bool begin(int descriptor) {
+        error_ = nullptr;
         descriptor_ = descriptor;
-        if (descriptor_ < 0) return false;
+        if (descriptor_ < 0) return fail("invalid GPX file descriptor");
         last_ms_ = -1;
         static const char header[] =
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -122,36 +147,44 @@ public:
     }
 
     bool append(const TrackPoint& point) {
+        error_ = nullptr;
         if (!std::isfinite(point.lat) || point.lat < -90 || point.lat > 90 ||
             !std::isfinite(point.lon) || point.lon < -180 || point.lon > 180 ||
             !std::isfinite(point.utc_epoch_sec) || point.utc_epoch_sec < 0 ||
             point.utc_epoch_sec >= 4102444800.0 ||
-            (!std::isnan(point.alt_m) && !std::isfinite(point.alt_m))) return false;
+            (!std::isnan(point.alt_m) && !std::isfinite(point.alt_m)))
+            return fail("invalid GPX point");
         const auto milliseconds = static_cast<int64_t>(std::floor(point.utc_epoch_sec * 1000.0));
-        if (milliseconds <= last_ms_) return false;
+        if (milliseconds <= last_ms_) return fail("non-monotonic GPX timestamp");
         const std::time_t seconds = static_cast<std::time_t>(milliseconds / 1000);
         const std::tm* utc = std::gmtime(&seconds);
-        if (!utc) return false;
+        if (!utc) return fail("cannot convert GPX timestamp");
         char time[40], elevation[64] = {};
-        if (std::strftime(time, sizeof(time), "%Y-%m-%dT%H:%M:%S", utc) == 0) return false;
+        if (std::strftime(time, sizeof(time), "%Y-%m-%dT%H:%M:%S", utc) == 0)
+            return fail("cannot format GPX timestamp");
         if (!std::isnan(point.alt_m)) {
             const int n = std::snprintf(elevation, sizeof(elevation), "<ele>%.1f</ele>", point.alt_m);
-            if (n < 0 || static_cast<size_t>(n) >= sizeof(elevation)) return false;
+            if (n < 0 || static_cast<size_t>(n) >= sizeof(elevation))
+                return fail("cannot format GPX elevation");
         }
         char line[240];
         const int length = std::snprintf(line, sizeof(line),
             "    <trkpt lat=\"%.7f\" lon=\"%.7f\">%s<time>%s.%03dZ</time></trkpt>\n",
             point.lat, point.lon, elevation, time, static_cast<int>(milliseconds % 1000));
-        if (length < 0 || static_cast<size_t>(length) >= sizeof(line) ||
-            !write(line)) return false;
+        if (length < 0 || static_cast<size_t>(length) >= sizeof(line))
+            return fail("cannot format GPX point");
+        if (!write(line)) return false;
         last_ms_ = milliseconds;
         return true;
     }
 
     bool finish() {
-        if (descriptor_ < 0) return false;
-        const bool synced = write("  </trkseg></trk>\n</gpx>\n") && sync_(descriptor_);
-        return close() && synced;
+        error_ = nullptr;
+        if (descriptor_ < 0) return fail("invalid GPX file descriptor");
+        bool synced = write("  </trkseg></trk>\n</gpx>\n");
+        if (synced && !sync_(descriptor_)) synced = fail("GPX sync failed");
+        const bool closed = close();
+        return closed && synced;
     }
 
     bool close() {
@@ -162,10 +195,18 @@ public:
         const bool ok = ::close(descriptor_) == 0;
 #endif
         descriptor_ = -1;
+        if (!ok && !error_) fail("GPX close failed");
         return ok;
     }
 
+    const char* errorMessage() const { return error_ ? error_ : "unknown GPX error"; }
+
 private:
+    bool fail(const char* message) {
+        error_ = message;
+        return false;
+    }
+
     bool write(const char* text) {
         size_t remaining = std::strlen(text);
         while (remaining) {
@@ -174,7 +215,7 @@ private:
 #else
             const auto written = ::write(descriptor_, text, remaining);
 #endif
-            if (written <= 0) return false;
+            if (written <= 0) return fail("GPX write failed");
             text += written;
             remaining -= static_cast<size_t>(written);
         }
@@ -184,6 +225,7 @@ private:
     Sync sync_;
     int descriptor_ = -1;
     int64_t last_ms_ = -1;
+    const char* error_ = nullptr;
 };
 
 }  // namespace nav_recording

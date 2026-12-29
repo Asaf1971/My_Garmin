@@ -180,14 +180,19 @@ While recording, accepted GPS fixes form a green trail buffered in PSRAM; no
 track file is written to the SD card during the session. On stop, the complete
 track is exported as a Strava-compatible GPX 1.1 file at
 `/recordings/track-NNNNNN.gpx`. Paused fixes are omitted; the trail connects
-the last pre-pause point to the first resumed point. Stopping clears the
-displayed trail but keeps the GPX file. Points include UTC timestamps and
-altitude when available. GPS UTC takes precedence; otherwise the RTC is
+the last pre-pause point to the first resumed point. The stats distance and
+elevation gain use the buffered track points; speed remains the live GPS
+speed. Stopping or starting a recording clears the trail, distance, elevation
+gain, and recording timer, but does not delete the GPX file. Points include UTC
+timestamps and altitude when available. GPS UTC takes precedence; otherwise the RTC is
 interpreted using `NAV_RTC_UTC_OFFSET_MINUTES`, which defaults to +120 minutes
 and does not automatically adjust for daylight saving time. Fixes with missing
 or non-increasing timestamps are rejected and reported as `GPX ERROR`; an
-RTC-only stream can therefore record at most one point per second. The GPX
-is written to a temporary file, synced and closed before being renamed.
+RTC-only stream can therefore record at most one point per second. The error
+clears when a later valid point is buffered, a recording is successfully
+stopped, or a new recording starts. The serial log identifies the timestamp
+failure or storage error. The GPX is written to a temporary file, synced and
+closed before being renamed.
 Storage or PSRAM errors stop the recording. Incomplete files are removed after
 write failures when possible.
 

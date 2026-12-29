@@ -391,6 +391,36 @@ int main() {
             }
             writer.close();
             if (file) std::fclose(file);
+        } else if (p[0] == "GPX_ERRORS") {
+            std::FILE* file=std::tmpfile();
+            nav_recording::GpxWriter writer(syncFailure);
+            bool opened=file && writer.begin(duplicateFile(file));
+            bool first=opened && writer.append({32,35,100,100});
+            bool duplicate=first && !writer.append({32,35,100,100}) &&
+                std::string(writer.errorMessage())=="non-monotonic GPX timestamp";
+            bool synced=first && !writer.finish() &&
+                std::string(writer.errorMessage())=="GPX sync failed";
+            if (file) std::fclose(file);
+            bool invalid=!writer.begin(-1) &&
+                std::string(writer.errorMessage())=="invalid GPX file descriptor";
+            std::cout << opened << '|' << duplicate << '|' << synced << '|' << invalid;
+        } else if (p[0] == "TRACK_STATS") {
+            nav_recording::Track path(std::realloc,std::free);
+            auto add = [&path](double lat, double alt) {
+                if (!path.reservePoint()) return false;
+                path.appendReserved({lat, 35, alt, 100});
+                return true;
+            };
+            bool added=add(32,100) && add(32.001,NAN) && add(32.002,110) && add(32.003,105);
+            const double expected=core::haversine_distance_m(32,35,32.003,35)/1000.0;
+            bool totals=std::abs(path.distanceKm()-expected)<1e-9 && path.elevationGainM()==10;
+            path.clear();
+            bool stopped=path.size()==0 && path.distanceKm()==0 && path.elevationGainM()==0;
+            bool restarted=add(33,200) && path.distanceKm()==0 && path.elevationGainM()==0;
+            restarted=restarted && add(33.001,201) && path.elevationGainM()==1;
+            path.clear();
+            restarted=restarted && add(34,300) && path.distanceKm()==0 && path.elevationGainM()==0;
+            std::cout << added << '|' << totals << '|' << stopped << '|' << restarted;
         } else if (p[0] == "TRACK") {
             using namespace nav_recording;
             Track path(std::realloc,std::free);
@@ -927,6 +957,8 @@ def run():
             check("center control orientation and recenter", "CENTER", [1, 1, 1])
             check("button routing and power holds", "BUTTON", [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1])
             check("recorded trail geometry and GPX", "TRACK", [1] * 16)
+            check("recording track totals and reset", "TRACK_STATS", [1] * 4)
+            check("GPX failure reasons", "GPX_ERRORS", [1] * 4)
             proc.stdin.write("GPX_HEX\n")
             proc.stdin.flush()
             xml = ET.fromstring(bytes.fromhex(proc.stdout.readline().strip()))

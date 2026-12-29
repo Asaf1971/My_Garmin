@@ -1285,6 +1285,14 @@ void failRecording(const char* message, bool sdFailure = false) {
     state.stop_recording();
 }
 
+void startRecording() {
+    recordedTrack.clear();
+    recordingActive = true;
+    recordingError = false;
+    diagnosticRecordingState();
+    Serial.println("[GPX] Buffering GPS points in PSRAM");
+}
+
 void syncRecording() {
     if (state.nav_substate == core::NavSubState::IDLE_NAV) {
         if (recordingActive) {
@@ -1331,7 +1339,7 @@ void syncRecording() {
                     gpxWriter.close();
                 }
                 if (!writeOk) {
-                    failRecording("cannot write GPX file", true);
+                    failRecording(gpxWriter.errorMessage(), true);
                     return;
                 }
                 if (SD_MMC.exists(candidatePath) || !SD_MMC.rename(recordingPath, candidatePath)) {
@@ -1347,6 +1355,8 @@ void syncRecording() {
                 recordingPath[0] = '\0';
             }
             recordedTrack.clear();
+            recordingError = false;
+            diagnosticRecordingState();
             if (diagnosticTimestampPending) {
                 diagnosticRecoveryChanged(diagnostic::TimestampRecovery::ENDED);
                 diagnosticTimestampPending = false;
@@ -1355,11 +1365,7 @@ void syncRecording() {
         return;
     }
     if (state.nav_substate == core::NavSubState::RECORDING && !recordingActive) {
-        recordedTrack.clear();
-        recordingActive = true;
-        recordingError = false;
-        diagnosticRecordingState();
-        Serial.println("[GPX] Buffering GPS points in PSRAM");
+        startRecording();
     }
 }
 
@@ -1556,12 +1562,7 @@ void acceptGpsPacket() {
     if (pendingGps.size() >= diagnostic::kBacklogLimit)
         diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "gps_backlog");
     if (nav_recording::acceptsFix(state)) {
-        if (!recordingActive) {
-            recordedTrack.clear();
-            recordingActive = true;
-            recordingError = false;
-            diagnosticRecordingState();
-        }
+        if (!recordingActive) startRecording();
         double utcEpoch = 0;
         uint8_t rtcRegisters[11] = {};
         bool hasRtcRaw = false;
@@ -1574,16 +1575,14 @@ void acceptGpsPacket() {
             result.gps_sample->lat, result.gps_sample->lon,
             result.gps_sample->altitude_available ? result.gps_sample->alt_m :
                 std::numeric_limits<double>::quiet_NaN(), utcEpoch};
-        const bool monotonic = recordedTrack.size() == 0 ||
-            std::floor(point.utc_epoch_sec * 1000.0) >
-                std::floor(recordedTrack[recordedTrack.size() - 1].utc_epoch_sec * 1000.0);
-        if (!hasUtc || !std::isfinite(utcEpoch) || utcEpoch < 0 ||
-            utcEpoch >= 4102444800.0 || !monotonic) {
+        const auto timestampCheck = diagnostic::timestampCheck(
+            hasUtc, utcEpoch, recordedTrack.size() != 0,
+            recordedTrack.size() ? recordedTrack[recordedTrack.size() - 1].utc_epoch_sec : 0);
+        if (timestampCheck != diagnostic::TimestampCheck::NONE) {
             if (!diagnosticTimestampPending) {
                 diagnostic::TimestampInfo info;
                 info.source = hasGpsUtc ? diagnostic::TimestampSource::GPS : diagnostic::TimestampSource::RTC;
-                info.check = diagnostic::timestampCheck(hasUtc, utcEpoch, recordedTrack.size() != 0,
-                    recordedTrack.size() ? recordedTrack[recordedTrack.size() - 1].utc_epoch_sec : 0);
+                info.check = timestampCheck;
                 info.recovery = diagnostic::TimestampRecovery::PENDING;
                 info.rtc_status = hasGpsUtc ? -1 : static_cast<int>(rtcStatus);
                 info.rejected_ms = millis();
@@ -1610,7 +1609,10 @@ void acceptGpsPacket() {
             }
             recordingError = true;
             diagnosticRecordingState();
-            Serial.println("[GPX] ERROR rejecting point: missing or non-monotonic UTC timestamp");
+            Serial.printf("[GPX] ERROR rejecting point: %s UTC timestamp (source=%s rtc_status=%d)\n",
+                          diagnostic::timestampCheckName(timestampCheck),
+                          hasGpsUtc ? "GPS" : "RTC",
+                          hasGpsUtc ? -1 : static_cast<int>(rtcStatus));
         } else if (!recordedTrack.reservePoint()) {
             failRecording("insufficient PSRAM for recorded trail");
         } else {
@@ -1621,6 +1623,8 @@ void acceptGpsPacket() {
                 diagnosticRecoveryChanged(diagnostic::TimestampRecovery::BUFFERED);
                 diagnosticTimestampPending = false;
                 Serial.println("[DIAG] timestamp rejection recovered; later point buffered");
+                recordingError = false;
+                diagnosticRecordingState();
             }
         }
     }
@@ -1936,8 +1940,8 @@ core::RenderSnapshot makeSnapshot(const core::NavSolution& solution) {
     snapshot.lon = solution.lon;
     snapshot.speed_kmh = solution.speed_kmh;
     snapshot.heading_deg = solution.heading_deg;
-    snapshot.distance_km = solution.distance_km;
-    snapshot.elev_gain_m = solution.elev_gain_m;
+    snapshot.distance_km = recordedTrack.distanceKm();
+    snapshot.elev_gain_m = recordedTrack.elevationGainM();
     snapshot.gps_status = solution.gps_status;
     snapshot.gps_lost_sec = solution.gps_lost_sec;
     snapshot.pos_uncertainty_m = solution.pos_uncertainty_m;
