@@ -2,6 +2,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -9,10 +10,59 @@ import gpxpy
 
 from amoled_Pysim.comm_and_io import GpsSample, GpxRecorder, load_track_points, validate_gps_sample
 from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_sentence
+from amoled_Pysim.raw_gpx_replay import main as raw_replay_main, replay_packets
 from amoled_Pysim.track_gps_udp import _sample_when, format_gga, format_rmc
 
 
 class TrackGpsUdpTests(unittest.TestCase):
+    def test_raw_replay_mixes_and_gpx_pacing(self):
+        when = datetime(2026, 12, 30, 6, 27, 34, 123000, tzinfo=timezone.utc)
+        points = [
+            {"lat": 32.0, "lon": 35.0, "ele": 10.0, "has_altitude": True,
+             "time": when + timedelta(seconds=i * 2), "speed_mps": 2.0}
+            for i in range(3)
+        ]
+        split = list(replay_packets(points, 0, 3, "split", "gpx"))
+        self.assertEqual([x[3] for x in split], ["rmc", "gga"] * 3)
+        self.assertEqual([x[2] for x in split], [0, 0, 2, 2, 4, 4])
+        self.assertEqual(
+            [parse_nmea_sentence(x[4].decode())["nmea_time"] for x in split],
+            ["062734.123", "062734.123", "062736.123", "062736.123",
+             "062738.123", "062738.123"],
+        )
+        for mix, expected in (("rmc", ["rmc"] * 3), ("gga", ["gga"] * 3),
+                              ("alternating", ["rmc", "gga", "rmc"])):
+            packets = list(replay_packets(points, 0, 3, mix, "fixed"))
+            self.assertEqual([x[3] for x in packets], expected)
+            self.assertEqual([x[2] for x in packets], [0, 0.5, 1])
+        with self.assertRaisesRegex(ValueError, "time must increase"):
+            list(replay_packets([points[1], points[0]], 0, 2, "split", "gpx"))
+
+    def test_raw_replay_sends_separate_udp_datagrams(self):
+        when = datetime(2026, 12, 30, tzinfo=timezone.utc)
+        points = [
+            {"lat": 32.0, "lon": 35.0, "ele": 0.0, "has_altitude": False,
+             "time": when + timedelta(seconds=i * 2)}
+            for i in range(2)
+        ]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.settimeout(2)
+            port = receiver.getsockname()[1]
+            with patch("amoled_Pysim.raw_gpx_replay.load_track_points", return_value=points), \
+                 patch("amoled_Pysim.raw_gpx_replay.time.monotonic", return_value=0), \
+                 patch("amoled_Pysim.raw_gpx_replay.time.sleep") as sleep:
+                self.assertEqual(raw_replay_main([
+                    "--board-ip", "127.0.0.1", "--port", str(port),
+                    "--pacing", "gpx", "--mix", "split",
+                ]), 0)
+            datagrams = [receiver.recvfrom(1024)[0] for _ in range(4)]
+        self.assertEqual([packet[3:6] for packet in datagrams],
+                         [b"RMC", b"GGA", b"RMC", b"GGA"])
+        self.assertTrue(all(packet.endswith(b"\r\n") and packet.count(b"$") == 1
+                            for packet in datagrams))
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 2])
+
     def test_metadata_talker_and_no_fix_after_valid_update(self):
         when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
         sample = GpsSample("UDP", 1, 1, 32.75, 35.24, alt_m=100,

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <optional>
 
 #ifdef _WIN32
 #include <io.h>
@@ -29,6 +30,46 @@ struct TrackPoint {
 inline bool acceptsFix(const core::NavigationStateMachine& state) {
     return state.state == core::SystemState::NAV_RECORDING &&
            state.nav_substate == core::NavSubState::RECORDING;
+}
+
+constexpr uint32_t kRmcDateMaxAgeMs = 5000;
+constexpr double kRmcDateMaxSkewSec = 5.0;
+
+// Which sentence supplied a point's UTC date: none (RTC), an RMC, or an earlier RMC (orphan GGA).
+enum class DateOrigin { RTC, RMC, CACHED_RMC };
+
+class RmcDateCache {
+public:
+    void remember(double epoch, uint32_t now) {
+        epoch_ = epoch;
+        ms_ = now;
+        valid_ = std::isfinite(epoch);
+    }
+    std::optional<double> resolve(double secondsOfDay, uint32_t now) const {
+        if (!valid_ || now - ms_ > kRmcDateMaxAgeMs) return std::nullopt;
+        double delta = secondsOfDay - std::fmod(epoch_, 86400.0);
+        if (delta < -43200) delta += 86400;  // midnight rollover
+        if (delta > 43200) delta -= 86400;
+        if (!(std::fabs(delta) <= kRmcDateMaxSkewSec)) return std::nullopt;
+        return epoch_ + delta;
+    }
+private:
+    double epoch_ = 0;
+    uint32_t ms_ = 0;
+    bool valid_ = false;
+};
+
+inline std::optional<double> resolveUtc(const core::GpsSample& fix, const RmcDateCache& cache,
+                                        uint32_t now, DateOrigin& origin) {
+    origin = DateOrigin::RTC;
+    std::optional<double> utc = fix.utc_epoch_sec;
+    if (utc) {
+        origin = DateOrigin::RMC;
+    } else if (fix.utc_seconds_of_day) {
+        utc = cache.resolve(*fix.utc_seconds_of_day, now);
+        if (utc) origin = DateOrigin::CACHED_RMC;
+    }
+    return utc;
 }
 
 class Track {
@@ -53,17 +94,29 @@ public:
         return true;
     }
 
-    void appendReserved(const TrackPoint& point) {
+    void appendReserved(const TrackPoint& point, DateOrigin origin = DateOrigin::RTC) {
         if (size_ != 0)
             distance_km_ += core::haversine_distance_m(
                 points_[size_ - 1].lat, points_[size_ - 1].lon, point.lat, point.lon) / 1000.0;
-        if (std::isfinite(point.alt_m)) {
-            if (has_altitude_ && point.alt_m > last_altitude_m_)
-                elev_gain_m_ += point.alt_m - last_altitude_m_;
-            last_altitude_m_ = point.alt_m;
-            has_altitude_ = true;
-        }
+        addAltitude(point.alt_m);
         points_[size_++] = point;
+        last_origin_ = origin;
+    }
+    // Absorbs the other half of a split RMC/GGA fix; returns false for any other point.
+    bool mergeCompanion(const TrackPoint& point, DateOrigin origin) {
+        const bool pair =
+            (last_origin_ == DateOrigin::RMC && origin == DateOrigin::CACHED_RMC) ||
+            (last_origin_ == DateOrigin::CACHED_RMC && origin == DateOrigin::RMC);
+        if (size_ == 0 || !pair ||
+            std::llround(points_[size_ - 1].utc_epoch_sec * 1000.0) !=
+                std::llround(point.utc_epoch_sec * 1000.0))
+            return false;
+        if (!std::isfinite(points_[size_ - 1].alt_m) && std::isfinite(point.alt_m)) {
+            points_[size_ - 1].alt_m = point.alt_m;
+            addAltitude(point.alt_m);
+        }
+        last_origin_ = DateOrigin::RTC;  // pair complete: further repeats are rejected
+        return true;
     }
     void clear() {
         size_ = 0;
@@ -71,6 +124,7 @@ public:
         elev_gain_m_ = 0.0;
         last_altitude_m_ = 0.0;
         has_altitude_ = false;
+        last_origin_ = DateOrigin::RTC;
     }
     size_t size() const { return size_; }
     double distanceKm() const { return distance_km_; }
@@ -78,6 +132,15 @@ public:
     const TrackPoint& operator[](size_t index) const { return points_[index]; }
 
 private:
+    void addAltitude(double altitude) {
+        if (!std::isfinite(altitude)) return;
+        if (has_altitude_ && altitude > last_altitude_m_)
+            elev_gain_m_ += altitude - last_altitude_m_;
+        last_altitude_m_ = altitude;
+        has_altitude_ = true;
+    }
+
+    DateOrigin last_origin_ = DateOrigin::RTC;
     Resize resize_;
     Release release_;
     TrackPoint* points_ = nullptr;

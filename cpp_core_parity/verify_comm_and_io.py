@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,6 +47,7 @@ HARNESS = r"""
 #include "ui_layout.h"
 #include "button_controls.h"
 #include "recording_track.h"
+#include "diagnostic_ring.h"
 #include "wifi_network.h"
 #include <cstdlib>
 #include <iomanip>
@@ -404,6 +406,33 @@ int main() {
             bool invalid=!writer.begin(-1) &&
                 std::string(writer.errorMessage())=="invalid GPX file descriptor";
             std::cout << opened << '|' << duplicate << '|' << synced << '|' << invalid;
+        } else if (p[0] == "ORPHAN") {
+            // ORPHAN|rtc_epoch_at_0ms|now_ms|datagram|... mirrors the firmware recording order.
+            using namespace nav_recording;
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            RmcDateCache cache;
+            Track track(std::realloc,std::free);
+            for (size_t i=2; i+1<p.size(); i+=2) {
+                const uint32_t now=static_cast<uint32_t>(num(p[i]));
+                UdpIngressResult r; std::string error;
+                if (!ingress.parse(p[i+1],1,0,r,error) || !r.gps_sample) { std::cout << "X|"; continue; }
+                const auto& fix=*r.gps_sample;
+                if (fix.utc_epoch_sec) cache.remember(*fix.utc_epoch_sec,now);
+                DateOrigin origin;
+                const auto utc=resolveUtc(fix,cache,now,origin);
+                const double epoch=utc ? *utc : std::floor(num(p[1])+now/1000.0);
+                const TrackPoint point{fix.lat,fix.lon,
+                    fix.altitude_available ? fix.alt_m : std::numeric_limits<double>::quiet_NaN(), epoch};
+                const auto verdict=diagnostic::timestampCheck(true,epoch,track.size()!=0,
+                    track.size() ? track[track.size()-1].utc_epoch_sec : 0);
+                char result='E';
+                if (track.mergeCompanion(point,origin)) result='M';
+                else if (verdict==diagnostic::TimestampCheck::NONE && track.reservePoint()) {
+                    track.appendReserved(point,origin); result='A';
+                }
+                std::cout << result << static_cast<int>(origin) << ':' << std::llround(epoch*1000) << '|';
+            }
+            std::cout << track.size() << '|' << std::llround(track.elevationGainM());
         } else if (p[0] == "TRACK_STATS") {
             nav_recording::Track path(std::realloc,std::free);
             auto add = [&path](double lat, double alt) {
@@ -959,6 +988,64 @@ def run():
             check("recorded trail geometry and GPX", "TRACK", [1] * 16)
             check("recording track totals and reset", "TRACK_STATS", [1] * 4)
             check("GPX failure reasons", "GPX_ERRORS", [1] * 4)
+
+            def sentence(body):
+                checksum = 0
+                for character in body:
+                    checksum ^= ord(character)
+                return f"${body}*{checksum:02X}"
+
+            def rmc(when):
+                return sentence(f"GPRMC,{when:%H%M%S}.{when.microsecond // 1000:03d},A,"
+                                f"3249.3770,N,03509.0660,E,0.00,0.00,{when:%d%m%y},,,A")
+
+            def gga(when, altitude=10):
+                return sentence(f"GPGGA,{when:%H%M%S}.{when.microsecond // 1000:03d},"
+                                f"3249.3770,N,03509.0660,E,1,08,0.9,{altitude},M,0.0,M,,")
+
+            def ms(when):
+                return round(when.timestamp() * 1000)
+
+            def orphan(label, rtc, steps, size, gain):
+                request = f"ORPHAN|{rtc.timestamp()}|" + "|".join(
+                    f"{now}|{datagram}" for now, datagram, _ in steps)
+                check(label, request, [result for *_, result in steps] + [size, gain])
+
+            t0 = datetime(2026, 12, 30, 6, 21, 6, 18000, tzinfo=timezone.utc)
+            t1, t2 = t0 + timedelta(milliseconds=999), t0 + timedelta(milliseconds=1982)
+            orphan("split RMC/GGA shares one point", t0 + timedelta(hours=15), [
+                (0, rmc(t0), f"A1:{ms(t0)}"),
+                (4, gga(t0, 10), f"M2:{ms(t0)}"),
+                (1000, rmc(t1), f"A1:{ms(t1)}"),
+                (1004, gga(t1, 13), f"M2:{ms(t1)}"),
+                (2000, gga(t2, 15), f"A2:{ms(t2)}"),
+                (2004, rmc(t2), f"M1:{ms(t2)}"),
+                (2008, gga(t2, 15), f"E2:{ms(t2)}"),
+            ], 3, 5)
+
+            before = datetime(2026, 12, 30, 23, 59, 59, tzinfo=timezone.utc)
+            after = before + timedelta(seconds=2)
+            orphan("midnight rollover across split datagrams", before + timedelta(hours=15), [
+                (0, rmc(before), f"A1:{ms(before)}"),
+                (4, gga(before), f"M2:{ms(before)}"),
+                (2000, gga(after), f"A2:{ms(after)}"),
+                (2004, rmc(after), f"M1:{ms(after)}"),
+            ], 2, 0)
+
+            start = datetime(2026, 12, 30, 6, 21, tzinfo=timezone.utc)
+            late = start + timedelta(seconds=6)
+            orphan("expired RMC cache falls back to RTC", start, [
+                (0, rmc(start), f"A1:{ms(start)}"),
+                (6000, gga(late), f"A0:{ms(late)}"),
+                (6004, rmc(late + timedelta(milliseconds=4)), f"A1:{ms(late) + 4}"),
+            ], 3, 0)
+            behind = start - timedelta(seconds=100)
+            orphan("stale or skewed cache never appends regressed time", behind, [
+                (0, rmc(start), f"A1:{ms(start)}"),
+                (100, gga(start - timedelta(seconds=60)), f"E0:{ms(behind)}"),
+                (6000, gga(late), f"E0:{ms(behind) + 6000}"),
+                (7000, rmc(start + timedelta(seconds=7)), f"A1:{ms(start) + 7000}"),
+            ], 2, 0)
             proc.stdin.write("GPX_HEX\n")
             proc.stdin.flush()
             xml = ET.fromstring(bytes.fromhex(proc.stdout.readline().strip()))

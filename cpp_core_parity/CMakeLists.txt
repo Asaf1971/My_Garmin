@@ -11,3 +11,10 @@ add_executable(core_cli
     state_machine.cpp
     step_schedular.cpp
 )
+
+add_executable(raw_replay_harness EXCLUDE_FROM_ALL
+    raw_replay_harness.cpp
+    comm_and_io.cpp
+    nav_core.cpp
+    state_machine.cpp
+)

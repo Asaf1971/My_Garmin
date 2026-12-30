@@ -50,6 +50,11 @@ values are JSON `null`. `timestamp_ingress_s` is the receiver's monotonic
 ingress timestamp, not a GPS UTC value. First-point status, rejection count,
 sequence, and RTC decode status are also recorded.
 
+A `GGA` without its own date reuses the last dated `RMC` when that was received
+within 5 s and its time of day is within 5 s (midnight rollover included); such
+points report `timestamp_source` 1. Otherwise the RTC is used. An `RMC`/`GGA`
+pair with the same timestamp is stored as one point, adding the `GGA` altitude.
+
 The raw RMC time/date and GGA time fields are hex-encoded byte strings, up to
 20 bytes per field; `timestamp_raw_truncated` indicates truncation. These are
 the last fields of each type in the datagram and may not be the sentence the

@@ -249,6 +249,7 @@ uint32_t softwareOffStartedMs = 0;
 bool eyesClosed = false;
 const char* powerOffRequest = nullptr;
 nav_recording::Track recordedTrack(ps_realloc, free);
+nav_recording::RmcDateCache rmcDateCache;
 nav_recording::GpxWriter gpxWriter([](int descriptor) {
     return fsync(descriptor) == 0;
 });
@@ -1529,9 +1530,10 @@ void acceptGpsPacket() {
         rtcSyncGuard.fix(*result.gps_sample->utc_seconds_of_day, fixNow);
     else
         rtcSyncGuard.noFix();
-    if (result.gps_sample->utc_epoch_sec)
+    if (result.gps_sample->utc_epoch_sec) {
+        rmcDateCache.remember(*result.gps_sample->utc_epoch_sec, fixNow);
         syncRtcFromGps(*result.gps_sample->utc_epoch_sec, fixNow);
-    else
+    } else
         syncRtcFromZda(result, fixNow);
     if (diagnosticSeenFix && !diagnosticGpsStalled &&
         fixNow - diagnosticLastFixMs >= diagnostic::kGpsStallMs)
@@ -1567,9 +1569,12 @@ void acceptGpsPacket() {
         uint8_t rtcRegisters[11] = {};
         bool hasRtcRaw = false;
         rtc_clock::Status rtcStatus = rtc_clock::Status::IO_ERROR;
-        const bool hasGpsUtc = result.gps_sample->utc_epoch_sec.has_value();
+        nav_recording::DateOrigin dateOrigin;
+        const auto gpsUtc = nav_recording::resolveUtc(*result.gps_sample, rmcDateCache,
+                                                      fixNow, dateOrigin);
+        const bool hasGpsUtc = gpsUtc.has_value();
         const bool hasUtc = hasGpsUtc
-            ? (utcEpoch = *result.gps_sample->utc_epoch_sec, true)
+            ? (utcEpoch = *gpsUtc, true)
             : ((rtcStatus = readRtcEpoch(utcEpoch, rtcRegisters, hasRtcRaw)) == rtc_clock::Status::OK);
         const nav_recording::TrackPoint point{
             result.gps_sample->lat, result.gps_sample->lon,
@@ -1578,7 +1583,9 @@ void acceptGpsPacket() {
         const auto timestampCheck = diagnostic::timestampCheck(
             hasUtc, utcEpoch, recordedTrack.size() != 0,
             recordedTrack.size() ? recordedTrack[recordedTrack.size() - 1].utc_epoch_sec : 0);
-        if (timestampCheck != diagnostic::TimestampCheck::NONE) {
+        if (recordedTrack.mergeCompanion(point, dateOrigin)) {
+            // Same fix as the last buffered point, split across datagrams.
+        } else if (timestampCheck != diagnostic::TimestampCheck::NONE) {
             if (!diagnosticTimestampPending) {
                 diagnostic::TimestampInfo info;
                 info.source = hasGpsUtc ? diagnostic::TimestampSource::GPS : diagnostic::TimestampSource::RTC;
@@ -1590,7 +1597,7 @@ void acceptGpsPacket() {
                 info.rejection_count = 1;
                 info.first_point = recordedTrack.size() == 0;
                 info.has_gps = hasGpsUtc;
-                if (hasGpsUtc) info.gps_epoch = *result.gps_sample->utc_epoch_sec;
+                if (hasGpsUtc) info.gps_epoch = *gpsUtc;
                 info.has_selected = hasUtc;
                 info.selected_epoch = utcEpoch;
                 info.has_previous = recordedTrack.size() != 0;
@@ -1616,7 +1623,7 @@ void acceptGpsPacket() {
         } else if (!recordedTrack.reservePoint()) {
             failRecording("insufficient PSRAM for recorded trail");
         } else {
-            recordedTrack.appendReserved(point);
+            recordedTrack.appendReserved(point, dateOrigin);
             if (diagnosticTimestampPending) {
                 diagnosticData.timestamp.recovered_ms = millis();
                 diagnosticData.timestamp.recovered_seq = static_cast<uint32_t>(result.gps_sample->seq);

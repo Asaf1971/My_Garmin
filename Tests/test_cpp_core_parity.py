@@ -9,12 +9,55 @@ from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 from amoled_Pysim.comm_and_io import GpsSample
+from amoled_Pysim.raw_gpx_replay import main as raw_replay_main
 from amoled_Pysim.track_gps_udp import format_gga, format_rmc
 
 from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_raw_replay_harness_reports_recording_transitions_and_gap_telemetry(self):
+        when = datetime(2026, 12, 30, 6, 27, 34, 123000, tzinfo=timezone.utc)
+        points = [
+            {"lat": 32.0, "lon": 35.0, "ele": 10.0, "has_altitude": True,
+             "time": when, "speed_mps": 2.0},
+            {"lat": 32.001, "lon": 35.0, "ele": 12.0, "has_altitude": True,
+             "time": when.replace(second=36), "speed_mps": 3.0},
+        ]
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="raw_replay_") as tmp:
+            build = Path(tmp) / "build"
+            subprocess.run(["cmake", "-S", str(root / "cpp_core_parity"), "-B", str(build)],
+                           check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["cmake", "--build", str(build), "--config", "Release",
+                            "--target", "raw_replay_harness"],
+                           check=True, stdout=subprocess.DEVNULL)
+            executable = next(
+                path for path in (build / "Release" / "raw_replay_harness.exe",
+                                  build / "raw_replay_harness", build / "raw_replay_harness.exe")
+                if path.exists()
+            )
+            log = Path(tmp) / "events.jsonl"
+            with patch("amoled_Pysim.raw_gpx_replay.load_track_points", return_value=points):
+                for mix in ("split", "gga"):
+                    raw_replay_main(["--harness", str(executable), "--log", str(log),
+                                     "--mix", mix, "--pacing", "gpx"])
+                    rows = [json.loads(line) for line in log.read_text().splitlines()]
+                    if mix == "split":
+                        self.assertEqual([r["transition"] for r in rows],
+                                         ["none", "set", "clear", "re-set"])
+                        self.assertEqual(rows[1]["timestamp_source"], "RTC")
+                        self.assertAlmostEqual(rows[1]["delta_ms"], -123, places=2)
+                        self.assertEqual(rows[2]["elapsed_s"], 2)
+                        self.assertGreater(rows[2]["speed_kmh"], 0)
+                        self.assertEqual(rows[3]["speed_kmh"], 0)
+                        self.assertIsNone(rows[3]["last_buffered_elevation_m"])
+                        self.assertEqual(rows[3]["sample_elevation_m"], 12)
+                    else:
+                        self.assertEqual([r["transition"] for r in rows], ["none", "none"])
+                        self.assertEqual(rows[1]["last_buffered_elevation_m"], 12)
+                        self.assertEqual(rows[1]["elev_gain_m"], 2)
+
     def test_rtc_gps_sync_and_nmea_time_sources(self):
         requests = [
             "RTC_SYNC",

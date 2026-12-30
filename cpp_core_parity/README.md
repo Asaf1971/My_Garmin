@@ -54,6 +54,42 @@ rules. Points without a valid, strictly increasing timestamp are rejected and
 reported; RTC-only fixes within the same second can therefore be rejected.
 GPX output is written and synced to a temporary file before it is renamed.
 
+## Raw GPX replay diagnostic
+
+`amoled_Pysim\raw_gpx_replay.py` is an opt-in sender: it does not change the
+normal GPX stream or the existing bundled sender. It derives speed and bearing
+from consecutive GPX points, preserves missing altitude, and emits GPX times to
+millisecond precision. `--mix split` sends RMC and GGA as separate datagrams for
+each point; `--mix alternating`, `rmc`, and `gga` send one sentence per point.
+`--pacing gpx` uses actual GPX time gaps; `fixed` uses 0.5 seconds per point.
+GPX times must be present, timezone-aware, and strictly increasing.
+
+To send to a recording device (start recording on the device first):
+
+```powershell
+python amoled_Pysim\raw_gpx_replay.py --board-ip <DEVICE_IP> --track data\track-000012.gpx --mix split --pacing gpx --start-point 393 --steps 3
+```
+
+For a reproducible host diagnostic, build the C++ harness and choose a log path:
+
+```powershell
+cmake -S cpp_core_parity -B cpp_core_parity\build
+cmake --build cpp_core_parity\build --config Release --target raw_replay_harness
+python amoled_Pysim\raw_gpx_replay.py --harness cpp_core_parity\build\Release\raw_replay_harness.exe --track data\track-000012.gpx --mix split --pacing gpx --log C:\path\to\telemetry.jsonl
+```
+
+The harness feeds individual datagrams directly to firmware C++ ingress, applies
+the firmware timestamp check and track accumulator, and runs navigation once per
+accepted datagram. Each JSONL row reports the input point and sentence, modeled
+set/clear/re-set transition and reason, timestamp source and delta, speed, sample
+and last buffered elevation, gain, and change flags. It uses a virtual RTC
+initialized to the first point's whole UTC second plus `--rtc-offset`, then
+advances it by the selected pacing. It does not model RTC synchronization,
+Wi-Fi, the firmware navigation tick schedule, SD, or the diagnostic ring's
+cooldown. Thus its transitions are not hardware captures and the selected RTC
+model can materially change the result. Live-device telemetry must be collected
+separately from device serial/diagnostics.
+
 ## Hybrid render tiles and cache
 
 Hybrid snapshots may include `render_tiles`, a separate list of 1–16 unique
