@@ -8,13 +8,48 @@ from unittest.mock import patch
 
 import gpxpy
 
-from amoled_Pysim.comm_and_io import GpsSample, GpxRecorder, UdpGpsBridge, load_track_points, validate_gps_sample
-from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_sentence
+from amoled_Pysim.comm_and_io import GpsSample, GpsStreamMux, GpxRecorder, UdpGpsBridge, load_track_points, validate_gps_sample
+from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_datagram, parse_nmea_sentence
+from amoled_Pysim.nav_core import NavigationEngine
 from amoled_Pysim.raw_gpx_replay import main as raw_replay_main, replay_packets
 from amoled_Pysim.track_gps_udp import _sample_when, format_gga, format_rmc
 
 
 class TrackGpsUdpTests(unittest.TestCase):
+    def test_merged_rmc_gga_speed_availability_in_both_orders(self):
+        sample = GpsSample("UDP", 1, 1, 32.75, 35.24, alt_m=100, speed_mps=5)
+        when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        rmc, gga = format_rmc(sample, when), format_gga(sample, when)
+        for packet in (rmc + gga, gga + rmc):
+            fixes = parse_nmea_datagram(packet.decode("ascii"))
+            self.assertEqual(len(fixes), 1)
+            self.assertTrue(fixes[0]["speed_available"])
+            self.assertAlmostEqual(fixes[0]["speed_mps"], 5, places=2)
+            self.assertEqual(fixes[0]["ele"], 100)
+
+    def test_live_fix_loss_reaches_engine_and_recovers(self):
+        receiver = LiveGpsUdpReceiver()
+        mux = GpsStreamMux(udp_bridge=UdpGpsBridge(receiver))
+        mux.set_live_gps(True)
+        engine = NavigationEngine(extrapolate_without_gps=False)
+        def tick():
+            return mux.build_tick_input(dt_sec=.25, sim_time_sec=1)
+        self.assertFalse(tick().gps_fix_lost)
+        sample = GpsSample("UDP", 1, 1, 32.75, 35.24, alt_m=100, speed_mps=5)
+        when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        packet = format_rmc(sample, when) + format_gga(sample, when)
+        receiver._process_datagram(packet)
+        self.assertAlmostEqual(engine.step(tick()).speed_kmh, 18, places=2)
+        self.assertAlmostEqual(engine.step(tick()).speed_kmh, 18, places=2)
+        receiver._process_datagram(b"$GNGGA,123457,,,,,0,00,,,,,,,\r\n")
+        no_fix = tick()
+        self.assertTrue(no_fix.gps_fix_lost)
+        self.assertEqual(engine.step(no_fix).speed_kmh, 0)
+        receiver._process_datagram(packet)
+        recovered = tick()
+        self.assertFalse(recovered.gps_fix_lost)
+        self.assertAlmostEqual(engine.step(recovered).speed_kmh, 18, places=2)
+
     def test_raw_replay_mixes_and_gpx_pacing(self):
         when = datetime(2026, 12, 30, 6, 27, 34, 123000, tzinfo=timezone.utc)
         points = [
@@ -233,8 +268,10 @@ class TrackGpsUdpTests(unittest.TestCase):
         receiver._flush_pending(force=True)
         point = receiver.get_snapshot()["point"]
         self.assertFalse(point["bearing_valid"])
+        self.assertFalse(point["speed_available"])
         bridge = UdpGpsBridge(receiver)
         self.assertFalse(bridge.poll_samples(1)[0].bearing_valid)
+        self.assertFalse(bridge.last_sample.speed_available)
         no_course = "$GPRMC,123456,A,3245.0000,N,03514.4000,E,2,,201226,,,"
         receiver._process_datagram(no_course)
         receiver._flush_pending(force=True)

@@ -29,6 +29,7 @@
 #include "render_selection.h"
 #include "rtc_clock.h"
 #include "ui_layout.h"
+#include "stats_screen.h"
 #include "button_controls.h"
 #include "battery_status.h"
 #include "power_key_config.h"
@@ -978,8 +979,7 @@ void drawText(int x, int y, const char* text, int size = 1, uint16_t color = WHI
 }
 
 void drawPageDots(const std::string& page) {
-    display->fillCircle(340, 20, 8, page == "MAP" ? 0x0620 : 0x4229);  // darker green active, dark gray inactive
-    display->fillCircle(340, 44, 8, page == "STATS" ? 0x0620 : 0x4229);
+    nav_stats::drawPageDots(*display, page);
 }
 
 void drawBattery(const core::RenderSnapshot& snapshot, int y = 52) {
@@ -1084,28 +1084,7 @@ void drawBoot() {
 }
 
 void drawStats(const core::RenderSnapshot& snapshot) {
-    display->fillScreen(BLACK);
-    drawText(63, 20, "ACTIVITY STATS", 2);
-    const unsigned long elapsed = static_cast<unsigned long>(snapshot.recording_elapsed_sec);
-    char buffer[40];
-    std::snprintf(buffer, sizeof(buffer), "%02lu:%02lu:%02lu",
-                  elapsed / 3600, (elapsed / 60) % 60, elapsed % 60);
-    drawText(78, 51, buffer, 2);
-    const nav_ui::Bounds* cards[] = {&nav_ui::menu_navigation, &nav_ui::menu_battery,
-                                    &nav_ui::menu_brightness, &nav_ui::menu_settings};
-    const char* labels[] = {"DISTANCE", "SPEED", "ELEVATION", "ELEV. GAIN"};
-    for (int i = 0; i < 4; ++i) {
-        drawBox(*cards[i], 0x10e4, 0x4a69);
-        drawText(cards[i]->x0 + 10, cards[i]->y0 + 18, labels[i]);
-    }
-    std::snprintf(buffer, sizeof(buffer), "%.1f km", snapshot.distance_km);
-    drawText(28, 160, buffer, 2);
-    std::snprintf(buffer, sizeof(buffer), "%.1f km/h", snapshot.speed_kmh);
-    drawText(203, 160, buffer, 2);
-    drawText(28, 330, "-- m", 2);
-    std::snprintf(buffer, sizeof(buffer), "%+.0f m", snapshot.elev_gain_m);
-    drawText(203, 330, buffer, 2);
-    drawPageDots("STATS");
+    nav_stats::draw(*display, snapshot);
 }
 
 void drawZoomInIcon(const nav_ui::Bounds& b) {
@@ -1196,7 +1175,8 @@ void renderScreen(const core::RenderSnapshot& snapshot) {
         display->fillScreen(BLACK);
         drawText(20, 100, snapshot.state.c_str(), 2);
     }
-    drawClock(snapshot.clock_hhmm);
+    if (!(state.state == core::SystemState::NAV_RECORDING && currentPage == "STATS"))
+        drawClock(snapshot.clock_hhmm);
     if (state.state == core::SystemState::NAV_RECORDING && currentPage == "MAP")
         drawMapBattery(snapshot);
     else if (state.state == core::SystemState::MAIN_MENU)
@@ -1942,6 +1922,7 @@ core::RenderSnapshot makeSnapshot(const core::NavSolution& solution) {
     snapshot.lat = solution.lat;
     snapshot.lon = solution.lon;
     snapshot.speed_kmh = solution.speed_kmh;
+    snapshot.elevation_m = solution.elevation_m;
     snapshot.heading_deg = solution.heading_deg;
     snapshot.distance_km = recordedTrack.distanceKm();
     snapshot.elev_gain_m = recordedTrack.elevationGainM();
@@ -1968,6 +1949,7 @@ void runNavigationTick() {
     const uint32_t started = micros();
     const uint32_t now = millis();
     uint32_t elapsed = now - lastNavMs;
+    const uint32_t speedElapsed = elapsed;
     if (elapsed == 0 || elapsed > 2000) elapsed = kNavTickMs;
     lastNavMs = now;
     const double dt = static_cast<double>(elapsed) / 1000.0;
@@ -1983,6 +1965,8 @@ void runNavigationTick() {
     input.pan_active = state.pan_active;
     input.pan_offset_px = state.pan_offset_px;
     input.viewport_width = kWidth;
+    input.gps_fix_lost = diagnosticNoFix;
+    input.speed_elapsed_sec = static_cast<double>(speedElapsed) / 1000.0;
     const core::NavSolution solution = navigation.step(input);
     diagnosticData.gps_status = static_cast<int>(solution.gps_status);
     diagnosticData.heading_deg = solution.heading_deg;

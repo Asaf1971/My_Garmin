@@ -48,10 +48,13 @@ HARNESS = r"""
 #include "button_controls.h"
 #include "recording_track.h"
 #include "diagnostic_ring.h"
+#include "stats_screen.h"
 #include "wifi_network.h"
+#include <algorithm>
 #include <cstdlib>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -60,6 +63,27 @@ double num(const std::string& s) { return std::strtod(s.c_str(), nullptr); }
 void* noMemory(void*, size_t) { return nullptr; }
 bool syncOk(int) { return true; }
 bool syncFailure(int) { return false; }
+struct StatsCanvas {
+    struct Text { int x,y,size; uint16_t color; std::string value; };
+    struct Rectangle { int x,y,w,h; uint16_t color; };
+    struct Circle { int x,y,r; uint16_t color; };
+    std::vector<Text> texts;
+    std::vector<Rectangle> rectangles;
+    std::vector<Rectangle> outlines;
+    std::vector<Circle> circles;
+    int x=0,y=0,size=1;
+    uint16_t color=0;
+    void fillScreen(uint16_t) {}
+    void setTextColor(uint16_t c) { color=c; }
+    void setTextSize(int s) { size=s; }
+    void setCursor(int a,int b) { x=a; y=b; }
+    void print(const char* s) { texts.push_back({x,y,size,color,s}); }
+    void fillRoundRect(int a,int b,int w,int h,int,uint16_t c) { rectangles.push_back({a,b,w,h,c}); }
+    void drawRoundRect(int a,int b,int w,int h,int,uint16_t c) { outlines.push_back({a,b,w,h,c}); }
+    void drawCircle(int,int,int,uint16_t) {}
+    void fillCircle(int a,int b,int r,uint16_t c) { circles.push_back({a,b,r,c}); }
+    void drawLine(int,int,int,int,uint16_t) {}
+};
 struct FakeWifi {
     bool station_ok=true, station=false, ap_ok=true, ap_up=false, udp_ok=true;
     bool concurrent=false, kept_ap=false;
@@ -348,6 +372,84 @@ int main() {
                           << '|' << g.fix_quality.value_or(-1) << '|' << g.satellites.value_or(-1)
                           << '|' << g.hdop.value_or(-1) << '|' << g.geoid_sep_m.value_or(-999)
                           << '|' << g.utc_epoch_sec.value_or(-1) << '|' << result.has_fix;
+            }
+        } else if (p[0] == "STATS_RENDER") {
+            core::RenderSnapshot snapshot;
+            snapshot.distance_km=6.4; snapshot.speed_kmh=num(p[1]); snapshot.elev_gain_m=288;
+            if (p[2]!="none") snapshot.elevation_m=num(p[2]);
+            snapshot.clock_hhmm="05:47"; snapshot.rec_state="RECORDING";
+            snapshot.recording_elapsed_sec=694;
+            StatsCanvas canvas; nav_stats::draw(canvas,snapshot);
+            for (const auto& r:canvas.rectangles)
+                std::cout << "R," << r.x << ',' << r.y << ',' << r.w << ',' << r.h << ',' << r.color << '|';
+            for (const auto& r:canvas.outlines)
+                std::cout << "O," << r.x << ',' << r.y << ',' << r.w << ',' << r.h << ',' << r.color << '|';
+            for (const auto& c:canvas.circles)
+                std::cout << "C," << c.x << ',' << c.y << ',' << c.r << ',' << c.color << '|';
+            for (const auto& t:canvas.texts)
+                std::cout << "T," << t.x << ',' << t.y << ',' << t.size << ',' << t.color << ',' << t.value << '|';
+        } else if (p[0] == "PAGE_DOTS") {
+            StatsCanvas canvas; nav_stats::drawPageDots(canvas,p[1]);
+            for (const auto& c:canvas.circles)
+                std::cout << "C," << c.x << ',' << c.y << ',' << c.r << ',' << c.color << '|';
+        } else if (p[0] == "HYBRID_ELEVATION") {
+            UdpIngress ingress(UdpIngressMode::HYBRID_SNAPSHOT);
+            UdpIngressResult result; std::string error;
+            const bool ok=ingress.parse(p[1],0,0,result,error);
+            std::cout << ok;
+            if (ok) {
+                std::cout << '|';
+                if (result.snapshot->elevation_m) std::cout << *result.snapshot->elevation_m;
+                else std::cout << "none";
+            }
+        } else if (p[0] == "ELEVATION_VALIDATE") {
+            NavSolution sample,clean; std::string error;
+            const bool missing=validate_nav_solution(sample,clean,error) && !clean.elevation_m;
+            sample.elevation_m=-12.5;
+            const bool negative=validate_nav_solution(sample,clean,error) && clean.elevation_m==sample.elevation_m;
+            sample.elevation_m=std::numeric_limits<double>::quiet_NaN();
+            const bool nan=!validate_nav_solution(sample,clean,error);
+            sample.elevation_m=std::numeric_limits<double>::infinity();
+            const bool inf=!validate_nav_solution(sample,clean,error);
+            NavigationEngine engine;
+            const bool initial=!engine.last_solution.elevation_m;
+            const bool saved=engine.set_last_known_pos(32,35,123.5).elevation_m==123.5;
+            StepScheduler scheduler;
+            RoutePoint point; point.lat=32; point.lon=35; point.alt_m=-12.5;
+            const auto scheduled=scheduler.run_step(1,1,false,false,{point});
+            const bool snapshot=scheduled.solution.elevation_m==point.alt_m &&
+                                scheduled.snapshot.elevation_m==point.alt_m;
+            std::cout << missing << '|' << negative << '|' << nan << '|' << inf << '|' << initial
+                      << '|' << saved << '|' << snapshot;
+        } else if (p[0] == "METRICS_SEQUENCE") {
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            NavigationEngine engine(32.794,34.9896,false,false);
+            NavTickInput tick;
+            for (size_t i=1; i+1<p.size(); i+=2) {
+                tick.dt_sec=num(p[i]);
+                tick.sim_time_sec+=tick.dt_sec;
+                tick.gps_samples.clear();
+                tick.gps_fix_lost=p[i+1]=="NOFIX";
+                tick.speed_elapsed_sec = p[i+1]=="STALL" ? std::optional<double>(3.1) : std::nullopt;
+                int speedAvailable=-1;
+                if (p[i+1]!="EMPTY" && p[i+1]!="NOFIX" && p[i+1]!="STALL") {
+                    std::string datagram=p[i+1];
+                    std::replace(datagram.begin(),datagram.end(),'~','\n');
+                    if (!ingress.parse(datagram,static_cast<int>(i),tick.sim_time_sec,result,error) ||
+                        !result.gps_sample || !result.gps_sample->valid) {
+                        std::cout << "ERROR";
+                        break;
+                    }
+                    tick.gps_samples.push_back(*result.gps_sample);
+                    speedAvailable=result.gps_sample->speed_available;
+                }
+                const auto solution=engine.step(tick);
+                if (i>1) std::cout << '|';
+                std::cout << solution.speed_kmh << ',';
+                if (solution.elevation_m) std::cout << *solution.elevation_m;
+                else std::cout << "none";
+                std::cout << ',' << solution.elev_gain_m << ',' << speedAvailable;
             }
         } else if (p[0] == "NMEA_BEARING") {
             std::string packet;

@@ -181,6 +181,33 @@ class NavigationEngineGpsLossTests(unittest.TestCase):
 
 
 class NavigationEngineStepTests(unittest.TestCase):
+    def test_missing_speed_grace_and_elevation(self):
+        engine = nav_core.NavigationEngine(extrapolate_without_gps=False)
+        def sample(seq, speed=0, altitude=0, has_speed=True, has_altitude=True):
+            return GpsSample("UDP", seq, seq, 47, 8, speed_mps=speed, alt_m=altitude,
+                             speed_available=has_speed, altitude_available=has_altitude)
+        def step(dt, sample_value=None, no_fix=False):
+            return engine.step(NavTickInput(
+                dt_sec=dt, sim_time_sec=1, gps_samples=() if sample_value is None else (sample_value,),
+                gps_fix_lost=no_fix,
+            ))
+
+        first = step(1, sample(1, speed=5, has_altitude=False))
+        self.assertIsNone(first.elevation_m)
+        self.assertEqual(first.speed_kmh, 18)
+        with_alt = step(.25, sample(2, altitude=100, has_speed=False))
+        self.assertEqual((with_alt.speed_kmh, with_alt.elevation_m, with_alt.elev_gain_m), (18, 100, 0))
+        missing = step(.25, sample(3, has_speed=False, has_altitude=False))
+        self.assertEqual((missing.speed_kmh, missing.elevation_m), (18, 100))
+        boundary = step(2.5, sample(4, altitude=105, has_speed=False))
+        self.assertEqual((boundary.speed_kmh, boundary.elevation_m, boundary.elev_gain_m), (18, 105, 5))
+        self.assertEqual(step(.01).speed_kmh, 0)
+        step(1, sample(5, speed=5))
+        self.assertEqual(step(.25, no_fix=True).speed_kmh, 0)
+        self.assertEqual(step(.25, sample(6, has_speed=False)).speed_kmh, 0)
+        step(1, sample(7, speed=5))
+        self.assertEqual(step(1, sample(8, speed=0)).speed_kmh, 0)
+
     def test_invalid_ticks_preserve_the_last_valid_solution(self):
         engine = nav_core.NavigationEngine(last_known_pos=(47.0, 8.0))
         valid = engine.step(tick(1.0, 1.0, (gps_sample(),)))

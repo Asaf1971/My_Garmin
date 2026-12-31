@@ -85,7 +85,7 @@ the GPX-reader demo, avoiding duplicate entry points.
 The required app sources are:
 
 - `src/navigation_render/main.cpp`
-- `src/navigation_render/rtc_clock.h`, `ui_layout.h`, `button_controls.h`,
+- `src/navigation_render/rtc_clock.h`, `ui_layout.h`, `stats_screen.h`, `button_controls.h`,
   `recording_track.h`, and `wifi_network.h`
 - `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
 - `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
@@ -173,7 +173,10 @@ record/pause and hold it for one second to stop recording. The center control
 recenters a panned map; otherwise it toggles head-up/north-up.
 Zooming while panned keeps the same geographic point at the map center.
 Without new GPS fixes, the standalone renderer holds the last GPS position
-and distance rather than extrapolating; it retains the last reported speed.
+and distance rather than extrapolating. It holds the last RMC speed for up to
+three seconds across missing-speed fixes or empty ticks, then displays zero;
+an explicit no-fix report clears speed immediately. The stats screen displays
+the last known elevation, or `-- m` before an altitude has been received.
 The existing GPS-loss indicator may still show `IMU`, but no IMU is connected.
 
 While recording, accepted GPS fixes form a green trail buffered in PSRAM; no

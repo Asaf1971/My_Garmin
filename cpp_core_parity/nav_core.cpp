@@ -133,6 +133,7 @@ NavSolution NavigationEngine::set_last_known_pos(double lat, double lon, double 
     auto selected = update_tiles(11, {{0.0, 0.0}}, false, 368);
     last_solution = {lat_, lon_, speed_kmh_, heading_deg_, distance_km_, elev_gain_m_,
                      gps_status, 0.0, pos_uncertainty_m_, selected};
+    last_solution.elevation_m = last_alt_m_;
     return last_solution;
 }
 
@@ -151,6 +152,9 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
     rejected_samples_total += rejected;
     map_orientation = valid_tick.map_orientation;
     const std::vector<GpsSample>& accepted = valid_tick.gps_samples;
+    speed_age_sec_ = std::min(kSpeedHoldSeconds + 1.0,
+                              speed_age_sec_ + valid_tick.speed_elapsed_sec.value_or(valid_tick.dt_sec));
+    if (valid_tick.gps_fix_lost) speed_age_sec_ = kSpeedHoldSeconds + 1.0;
 
     if (!accepted.empty()) {
         for (const GpsSample& sample : accepted) {
@@ -172,7 +176,11 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
                 last_alt_m_ = sample.alt_m;
                 has_alt_ = true;
             }
-            speed_kmh_ = std::max(0.0, sample.speed_mps * 3.6);
+            if (sample.speed_available) {
+                last_speed_kmh_ = std::max(0.0, sample.speed_mps * 3.6);
+                speed_age_sec_ = 0.0;
+            }
+            speed_kmh_ = speed_age_sec_ <= kSpeedHoldSeconds ? last_speed_kmh_ : 0.0;
             if (sample.bearing_valid && speed_kmh_ >= kHeadingMinSpeedKmh) {
                 double bearing = wrap_degrees(sample.bearing_deg);
                 if (map_orientation == MapOrientation::HEAD_UP)
@@ -187,6 +195,8 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
     } else {
         gps_lost_sec += valid_tick.dt_sec;
         gps_status = gps_lost_sec <= 300.0 ? NavGpsStatus::IMU : NavGpsStatus::NAV_FAIL;
+        if (!extrapolate_without_gps_ && speed_age_sec_ > kSpeedHoldSeconds)
+            speed_kmh_ = 0.0;
         double speed_mps = std::max(0.0, speed_kmh_ / 3.6);
         if (extrapolate_without_gps_ && speed_mps > 0.0 && has_fix_ever_) {
             double step_dist = speed_mps * valid_tick.dt_sec;
@@ -208,6 +218,7 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
     NavSolution candidate{lat_, lon_, speed_kmh_, heading_deg_, distance_km_,
                           elev_gain_m_, gps_status, gps_lost_sec,
                           pos_uncertainty_m_, selected};
+    if (has_alt_) candidate.elevation_m = last_alt_m_;
     NavSolution clean;
     if (validate_nav_solution(candidate, clean, last_error)) last_solution = clean;
     return last_solution;

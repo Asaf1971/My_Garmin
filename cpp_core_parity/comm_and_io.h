@@ -52,6 +52,7 @@ struct GpsSample {
     bool altitude_available = true;
     // Legacy callers provide a bearing; NMEA ingress explicitly marks missing courses.
     bool bearing_valid = true;
+    bool speed_available = true;
 };
 
 struct NavTickInput {
@@ -63,6 +64,8 @@ struct NavTickInput {
     std::array<double, 2> pan_offset_px{{0.0, 0.0}};
     bool pan_active = false;
     int viewport_width = 368;
+    bool gps_fix_lost = false;
+    std::optional<double> speed_elapsed_sec;
 };
 
 struct NavSolution {
@@ -76,6 +79,7 @@ struct NavSolution {
     double gps_lost_sec = 0.0;
     double pos_uncertainty_m = 25.0;
     std::vector<TileKey> active_tiles;
+    std::optional<double> elevation_m;
 };
 
 struct RenderSnapshot {
@@ -104,6 +108,7 @@ struct RenderSnapshot {
     std::string power_level = "NORMAL";
     std::string main_menu_selection = "NAVIGATION";
     std::string clock_hhmm = "--:--";
+    std::optional<double> elevation_m;
 };
 
 bool validate_gps_sample(const GpsSample& sample);

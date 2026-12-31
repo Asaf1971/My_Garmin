@@ -42,6 +42,7 @@ TICK_SECONDS = 1.0
 HEADING_SMOOTH_FACTOR = 0.18
 HEADING_JITTER_THRESHOLD_DEG = 1.0
 HEADING_MIN_SPEED_KMH = 3.0
+SPEED_HOLD_SECONDS = 3.0
 BOUNDARY_EPS = 1e-9
 
 # --- סף מכונת מצבי GPS תלת-מצבית וערכי ברירת מחדל ללא אות (BL-10 / BL-13) ---
@@ -363,10 +364,12 @@ class NavigationEngine:
         heading_alpha: float = HEADING_SMOOTH_FACTOR,
         gps_loss_limit_sec: float = GPS_LOST_IMU_MAX_SEC,
         default_zoom_level: int = DEFAULT_WIDE_ZOOM_LEVEL,
+        extrapolate_without_gps: bool = True,
     ):
         self.gps_loss_limit_sec = float(gps_loss_limit_sec)
         self.heading_alpha = float(heading_alpha)
         self.default_zoom_level = int(default_zoom_level)
+        self.extrapolate_without_gps = extrapolate_without_gps
 
         init_lat, init_lon = (
             (float(last_known_pos[0]), float(last_known_pos[1]))
@@ -381,6 +384,8 @@ class NavigationEngine:
         self._last_alt_m: float | None = None
 
         self._speed_kmh: float = 0.0
+        self._last_speed_kmh: float = 0.0
+        self._speed_age_sec: float = SPEED_HOLD_SECONDS + 1.0
         self._heading_deg: float = 0.0
         self._map_orientation: MapOrientation = MapOrientation.HEAD_UP
         self._distance_km: float = 0.0
@@ -552,6 +557,9 @@ class NavigationEngine:
         dt_sec = valid_tick.dt_sec
         samples: tuple[GpsSample, ...] = valid_tick.gps_samples
         self.set_map_orientation(valid_tick.map_orientation)
+        self._speed_age_sec = min(SPEED_HOLD_SECONDS + 1.0, self._speed_age_sec + dt_sec)
+        if valid_tick.gps_fix_lost:
+            self._speed_age_sec = SPEED_HOLD_SECONDS + 1.0
 
         has_valid_fix = len(samples) > 0
         if has_valid_fix:
@@ -573,7 +581,12 @@ class NavigationEngine:
                 self._lon = sample.lon
                 if sample.altitude_available:
                     self._last_alt_m = sample.alt_m
-                self._speed_kmh = max(0.0, sample.speed_mps * 3.6)
+                if sample.speed_available:
+                    self._last_speed_kmh = max(0.0, sample.speed_mps * 3.6)
+                    self._speed_age_sec = 0.0
+                self._speed_kmh = (
+                    self._last_speed_kmh if self._speed_age_sec <= SPEED_HOLD_SECONDS else 0.0
+                )
                 if sample.bearing_valid and self._speed_kmh >= HEADING_MIN_SPEED_KMH:
                     if self._map_orientation == MapOrientation.HEAD_UP:
                         self._heading_deg = damp_heading_deg(
@@ -599,15 +612,17 @@ class NavigationEngine:
                 self._gps_status = NavGpsStatus.NAV_FAIL
 
             # התבדרות אי-ודאות עתידית (IMU / Dead-Reckoning) ללא עצירת הקלטה או קריסה
+            if not self.extrapolate_without_gps and self._speed_age_sec > SPEED_HOLD_SECONDS:
+                self._speed_kmh = 0.0
             speed_mps = max(0.0, self._speed_kmh / 3.6)
-            if speed_mps > 0.0 and self._has_fix_ever:
+            if self.extrapolate_without_gps and speed_mps > 0.0 and self._has_fix_ever:
                 step_dist_m = speed_mps * dt_sec
                 rad = math.radians(self._heading_deg)
                 east_m = math.sin(rad) * step_dist_m
                 north_m = math.cos(rad) * step_dist_m
                 self._lat, self._lon = meters_to_latlon(self._lat, self._lon, east_m, north_m)
                 self._distance_km += step_dist_m / 1000.0
-            else:
+            elif speed_mps == 0.0:
                 self._speed_kmh = 0.0
 
             drift_rate_mps = 0.35 if self._gps_status == NavGpsStatus.IMU else 1.2

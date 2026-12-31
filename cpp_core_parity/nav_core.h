@@ -8,6 +8,7 @@
 namespace core {
 
 constexpr double kHeadingMinSpeedKmh = 3.0;
+constexpr double kSpeedHoldSeconds = 3.0;
 
 double haversine_distance_m(double lat1, double lon1, double lat2, double lon2);
 double calc_bearing_deg(double lat1, double lon1, double lat2, double lon2);
@@ -67,6 +68,8 @@ private:
     double last_alt_m_ = 0.0;
     bool has_alt_ = false;
     double speed_kmh_ = 0.0;
+    double last_speed_kmh_ = 0.0;
+    double speed_age_sec_ = kSpeedHoldSeconds + 1.0;
     double heading_deg_ = 0.0;
     double distance_km_ = 0.0;
     double elev_gain_m_ = 0.0;

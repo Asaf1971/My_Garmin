@@ -92,6 +92,7 @@ StepResult StepScheduler::run_step(double dt_sec, double sim_time_sec,
     };
     result.snapshot.recording_elapsed_sec = state_machine.recording_elapsed_sec;
     result.snapshot.power_level = power_level_name(state_machine.power_level);
+    result.snapshot.elevation_m = solution.elevation_m;
     return result;
 }
 

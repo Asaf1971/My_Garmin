@@ -601,6 +601,14 @@ class FakeGpsReceiver:
 
 
 class GpsStreamingAndNavigationContractTests(unittest.TestCase):
+    def test_missing_altitude_dict_does_not_invent_zero_elevation(self):
+        for point, expected in (({"lat": 47, "lon": 8}, False),
+                                ({"lat": 47, "lon": 8, "ele": None}, False),
+                                ({"lat": 47, "lon": 8, "has_altitude": True}, False),
+                                ({"lat": 47, "lon": 8, "alt_m": 0}, True)):
+            sample = comm.point_dict_to_gps_sample(point, source="GPX", seq=1, timestamp_sec=1)
+            self.assertEqual(sample.altitude_available, expected)
+
     def test_validate_gps_sample_rejects_invalid_values_without_raising(self):
         invalid_samples = (
             object(),

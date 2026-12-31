@@ -88,6 +88,8 @@ bool validate_nav_tick_input(const NavTickInput& input, NavTickInput& normalized
     error.clear();
     int zoom;
     if (!std::isfinite(input.dt_sec) || input.dt_sec <= 0 ||
+        (input.speed_elapsed_sec && (!std::isfinite(*input.speed_elapsed_sec) ||
+                                     *input.speed_elapsed_sec < 0)) ||
         !std::isfinite(input.sim_time_sec) || input.sim_time_sec < 0 ||
         !valid_orientation(input.map_orientation) ||
         !clamp_zoom(input.zoom_level, zoom) ||
@@ -119,6 +121,10 @@ bool validate_nav_solution(const NavSolution& solution, NavSolution& normalized,
             error = "Non-finite value detected in NavSolution";
             return false;
         }
+    }
+    if (solution.elevation_m && !std::isfinite(*solution.elevation_m)) {
+        error = "Invalid elevation in NavSolution";
+        return false;
     }
     if (solution.gps_status != NavGpsStatus::GPS && solution.gps_status != NavGpsStatus::IMU &&
         solution.gps_status != NavGpsStatus::NAV_FAIL) {
@@ -447,6 +453,16 @@ bool parse_snapshot(const std::string& data, UdpIngressResult& output, std::stri
         error = "Invalid snapshot field";
         return false;
     }
+    const Json* elevation = field(root, "elevation_m");
+    if (elevation && elevation->type != Json::Type::Null) {
+        double value;
+        if (!number(elevation, -std::numeric_limits<double>::max(),
+                    std::numeric_limits<double>::max(), value)) {
+            error = "Invalid snapshot elevation";
+            return false;
+        }
+        s.elevation_m = value;
+    }
     s.gps_status = status == "GPS" ? NavGpsStatus::GPS : status == "IMU" ? NavGpsStatus::IMU : NavGpsStatus::NAV_FAIL;
     s.active_overlay = overlay == "BRIGHTNESS" ? OverlayType::BRIGHTNESS : overlay == "ZOOM" ? OverlayType::ZOOM : OverlayType::NONE;
     s.settings_selection = setting == "ZOOM" ? SettingKey::ZOOM : setting == "MAP_ORIENTATION" ? SettingKey::MAP_ORIENTATION : SettingKey::BRIGHTNESS;
@@ -654,6 +670,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
     sample.seq = seq;
     sample.timestamp_sec = timestamp;
     sample.bearing_valid = false;
+    sample.speed_available = false;
     type = parts.empty() || parts[0].size() < 3 ? "" :
         parts[0].substr(parts[0].size() - 3);
     if (type == "GSA" || type == "GSV" || type == "VTG") return true;
@@ -723,6 +740,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
         }
         sample.speed_mps *= 0.514444;
         sample.bearing_valid = !parts[8].empty();
+        sample.speed_available = !parts[7].empty();
     } else {
         int quality, satellites;
         if (parts.size() < 10 || !nmea_integer(parts[6], 9, quality) ||
@@ -817,6 +835,7 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                         merged_sample.lat = parsed_sample.lat;
                         merged_sample.lon = parsed_sample.lon;
                         merged_sample.speed_mps = parsed_sample.speed_mps;
+                        merged_sample.speed_available = parsed_sample.speed_available;
                         merged_sample.bearing_deg = parsed_sample.bearing_deg;
                         merged_sample.bearing_valid = parsed_sample.bearing_valid;
                         merged_sample.utc_epoch_sec = parsed_sample.utc_epoch_sec;

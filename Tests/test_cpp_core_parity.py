@@ -16,6 +16,102 @@ from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_device_stats_render_and_speed_elevation_pipeline(self):
+        rmc = "$GPRMC,123456,A,3245.0000,N,03514.4000,E,10,90,201226,,,"
+        stopped = "$GPRMC,123457,A,3245.0000,N,03514.4000,E,0,90,201226,,,"
+        missing_speed = "$GPRMC,123458,A,3245.0000,N,03514.4000,E,,90,201226,,,"
+        def gga(altitude):
+            return f"$GPGGA,123456,3245.0000,N,03514.4000,E,1,08,0.9,{altitude},M,0,M,,"
+
+        steps = [
+            ("1", rmc), (".25", gga("100")), (".25", gga("")),
+            ("2.5", gga("105")), (".01", "EMPTY"),
+            ("1", rmc), (".25", missing_speed), (".25", stopped),
+            ("1", rmc), (".25", "NOFIX"), (".25", gga("")),
+            ("1", rmc), (".25", "STALL"), (".25", gga("")),
+            ("1", rmc + "~" + gga("105")), ("1", gga("105") + "~" + rmc),
+        ]
+        from amoled_Pysim.hybrid_udp import snapshot_payload
+        from amoled_Pysim.step_schedular import StepScheduler
+        snapshot = snapshot_payload(StepScheduler(route_points=[
+            {"lat": 32, "lon": 35, "ele": -12.5}
+        ]).run_step(dt_sec=.25), 1, 1)
+        snapshot.pop("elevation_m", None)
+        def hybrid(**fields):
+            return "HYBRID_ELEVATION|" + json.dumps({**snapshot, **fields})
+        commands = [
+            "ELEVATION_VALIDATE",
+            "METRICS_SEQUENCE|" + "|".join(item for step in steps for item in step),
+            "STATS_RENDER|17.4|274",
+            "STATS_RENDER|0|none",
+            hybrid(), hybrid(elevation_m=None), hybrid(elevation_m=-12.5),
+            hybrid(elevation_m=True), hybrid(elevation_m=float("inf")),
+            "PAGE_DOTS|MAP", "PAGE_DOTS|STATS",
+        ]
+        with tempfile.TemporaryDirectory(prefix="activity_stats_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            result = subprocess.run([str(exe)], input="\n".join(commands) + "\n",
+                                    text=True, capture_output=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0], "1|1|1|1|1|1|1")
+        metrics = [item.split(",") for item in lines[1].split("|")]
+        moving = 10 * 0.514444 * 3.6
+        for i in (0, 1, 2, 3, 5, 6, 8, 11, 14, 15):
+            self.assertAlmostEqual(float(metrics[i][0]), moving)
+        for i in (4, 7, 9, 10, 12, 13):
+            self.assertEqual(float(metrics[i][0]), 0)
+        self.assertEqual([x[1] for x in metrics[:5]], ["none", "100", "100", "105", "105"])
+        self.assertEqual([float(x[2]) for x in metrics[:5]], [0, 0, 0, 5, 5])
+        self.assertEqual([int(x[3]) for x in metrics],
+                         [1, 0, 0, 0, -1, 1, 0, 1, 1, -1, 0, 1, -1, 0, 1, 1])
+        self.assertEqual(lines[4:9], ["1|none", "1|none", "1|-12.5", "0", "0"])
+        map_dots = [entry.split(",") for entry in lines[9].split("|") if entry]
+        stats_dots = [entry.split(",") for entry in lines[10].split("|") if entry]
+        self.assertEqual([dot[1:4] for dot in map_dots], [["340", "20", "8"], ["340", "44", "8"]])
+        self.assertEqual([dot[1:4] for dot in stats_dots], [dot[1:4] for dot in map_dots])
+        self.assertEqual([dot[4] for dot in stats_dots], [map_dots[1][4], map_dots[0][4]])
+        self.assertNotEqual(stats_dots[0][4], stats_dots[1][4])
+
+        for line, speed, elevation in zip(lines[2:4], ("17.4", "0.0"), ("274", "--")):
+            entries = [item.split(",") for item in line.split("|") if item]
+            rects = [entry for entry in entries if entry[0] == "R"]
+            outlines = [entry for entry in entries if entry[0] == "O"]
+            dots = [entry for entry in entries if entry[0] == "C" and entry[1] == "340"]
+            texts = [entry for entry in entries if entry[0] == "T"]
+            self.assertEqual(len(rects), 5)  # clock pill and four cards
+            self.assertEqual([entry[1:5] for entry in outlines], [entry[1:5] for entry in rects[1:]])
+            self.assertEqual(dots, stats_dots)
+            self.assertEqual(len({entry[5] for entry in rects[1:]}), 4)
+            content = {entry[5] for entry in texts}
+            self.assertTrue({"ACTIVITY STATS", "05:47", "00:11:34", "DISTANCE",
+                             "SPEED", "ELEVATION", "ELEV. GAIN", "6.4", speed,
+                             elevation, "+288", "km", "km/h", "m"} <= content)
+            def bounds(entry):
+                x, y, size = map(int, entry[1:4])
+                return x, y, x + len(entry[5]) * 6 * size, y + 8 * size
+            title = bounds(next(entry for entry in texts if entry[5] == "ACTIVITY STATS"))
+            clock = bounds(next(entry for entry in texts if entry[5] == "05:47"))
+            timer = bounds(next(entry for entry in texts if entry[5] == "00:11:34"))
+            self.assertLessEqual(title[2], clock[0])
+            self.assertEqual(title[1], clock[1])
+            self.assertLess(clock[0], 260)
+            self.assertLessEqual(title[3], timer[1])
+            self.assertLessEqual(clock[2], int(dots[0][1]) - int(dots[0][3]))
+            for entry in texts:
+                left, top, right, bottom = bounds(entry)
+                self.assertTrue(0 <= left < right <= 368, entry)
+                self.assertTrue(0 <= top < bottom <= 448, entry)
+            for rect in rects[1:]:
+                x, y, width, height = map(int, rect[1:5])
+                card_text = [bounds(entry) for entry in texts
+                             if x <= int(entry[1]) < x + width and y <= int(entry[2]) < y + height]
+                self.assertEqual(len(card_text), 3)
+                for left, top, right, bottom in card_text:
+                    self.assertTrue(x <= left < right <= x + width)
+                    self.assertTrue(y <= top < bottom <= y + height)
+                for a, b in zip(card_text, card_text[1:]):
+                    self.assertLessEqual(a[3], b[1])
+
     def test_split_nmea_heading_and_raw_bearing_diagnostics(self):
         def rmc(speed, bearing):
             return f"$GPRMC,123456,A,3245.0000,N,03514.4000,E,{speed},{bearing},201226,,,"
@@ -97,7 +193,7 @@ class CompareCoreTests(unittest.TestCase):
                         self.assertAlmostEqual(rows[1]["delta_ms"], -123, places=2)
                         self.assertEqual(rows[2]["elapsed_s"], 2)
                         self.assertGreater(rows[2]["speed_kmh"], 0)
-                        self.assertEqual(rows[3]["speed_kmh"], 0)
+                        self.assertAlmostEqual(rows[3]["speed_kmh"], rows[2]["speed_kmh"])
                         self.assertIsNone(rows[3]["last_buffered_elevation_m"])
                         self.assertEqual(rows[3]["sample_elevation_m"], 12)
                     else:

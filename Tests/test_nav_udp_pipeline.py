@@ -37,6 +37,14 @@ def packet(**changes):
 
 
 class NavUdpPipelineTests(unittest.TestCase):
+    def test_optional_elevation_in_hybrid_snapshot(self):
+        self.assertIsNone(parse_nav_datagram(packet()).snapshot.elevation_m)
+        self.assertIsNone(parse_nav_datagram(packet(elevation_m=None)).snapshot.elevation_m)
+        self.assertEqual(parse_nav_datagram(packet(elevation_m=-12.5)).snapshot.elevation_m, -12.5)
+        for invalid in (float("nan"), float("inf"), True, "100"):
+            with self.subTest(elevation=invalid), self.assertRaises(ValueError):
+                parse_nav_datagram(packet(elevation_m=invalid))
+
     def test_interactive_desktop_entry_sends_fixed_cadence(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:

@@ -140,6 +140,10 @@ def parse_nav_datagram(data: bytes) -> NavDatagram:
         gps_lost_sec=_number(field("gps_lost_sec"), "gps_lost_sec", 0, 1e15),
         pos_uncertainty_m=_number(field("pos_uncertainty_m"), "pos_uncertainty_m", 0, 1e12),
         active_tiles=tuple(tiles),
+        elevation_m=(
+            None if message.get("elevation_m") is None
+            else _number(message["elevation_m"], "elevation_m", -math.inf, math.inf)
+        ),
     )
     state = _enum(SystemState, field("state"), "state")
     rec_state = _enum(NavSubState, field("rec_state"), "rec_state")

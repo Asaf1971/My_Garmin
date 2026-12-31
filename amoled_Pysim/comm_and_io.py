@@ -501,6 +501,7 @@ class GpsSample:
     utc_epoch_sec: float | None = None
     altitude_available: bool = True
     bearing_valid: bool = True
+    speed_available: bool = True
 
 
 @dataclass(frozen=True)
@@ -558,6 +559,8 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
         return SampleValidationResult(False, reason="Invalid altitude_available")
     if not isinstance(sample.bearing_valid, bool):
         return SampleValidationResult(False, reason="Invalid bearing_valid")
+    if not isinstance(sample.speed_available, bool):
+        return SampleValidationResult(False, reason="Invalid speed_available")
 
     normalized = GpsSample(
         source=sample.source,
@@ -576,6 +579,7 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
         utc_epoch_sec=sample.utc_epoch_sec,
         altitude_available=sample.altitude_available,
         bearing_valid=sample.bearing_valid,
+        speed_available=sample.speed_available,
     )
     return SampleValidationResult(True, sample=normalized)
 
@@ -592,6 +596,7 @@ class NavTickInput:
     pan_offset_px: tuple[float, float] = (0.0, 0.0)
     pan_active: bool = False
     viewport_width: int = 368
+    gps_fix_lost: bool = False
 
 
 @dataclass(frozen=True)
@@ -639,6 +644,8 @@ def validate_nav_tick_input(tick_input: object) -> TickInputValidationResult:
         return TickInputValidationResult(False, reason=f"Invalid pan_offset_px: {pan!r}")
     if not isinstance(tick_input.pan_active, bool):
         return TickInputValidationResult(False, reason="Invalid pan_active")
+    if not isinstance(tick_input.gps_fix_lost, bool):
+        return TickInputValidationResult(False, reason="Invalid gps_fix_lost")
     viewport_width = tick_input.viewport_width
     if (
         isinstance(viewport_width, bool)
@@ -665,6 +672,7 @@ def validate_nav_tick_input(tick_input: object) -> TickInputValidationResult:
         pan_offset_px=(float(pan[0]), float(pan[1])),
         pan_active=tick_input.pan_active,
         viewport_width=viewport_width,
+        gps_fix_lost=tick_input.gps_fix_lost,
     )
     return TickInputValidationResult(True, tick_input=normalized, rejected_samples=rejected)
 
@@ -1058,8 +1066,8 @@ def point_dict_to_gps_sample(
     valid: bool = True,
 ) -> GpsSample:
     """ממיר מילון נקודת GPS (מ-UDP או GPX) ל-GpsSample (MSG-GPS-01)."""
-    alt_raw = pt.get("ele", pt.get("alt_m", 0.0))
-    speed_raw = pt.get("speed_mps", 0.0)
+    alt_raw = pt.get("ele", pt.get("alt_m"))
+    speed_raw = pt.get("speed_mps")
     bearing_raw = pt.get("bearing_deg", pt.get("heading_deg"))
 
     return GpsSample(
@@ -1077,8 +1085,9 @@ def point_dict_to_gps_sample(
         hdop=pt.get("hdop"),
         geoid_sep_m=pt.get("geoid_sep_m"),
         utc_epoch_sec=pt.get("utc_epoch_sec"),
-        altitude_available=bool(pt.get("has_altitude", alt_raw is not None)),
+        altitude_available=alt_raw is not None and bool(pt.get("has_altitude", True)),
         bearing_valid=pt.get("bearing_valid", bearing_raw is not None and pt.get("has_rmc", True)),
+        speed_available=pt.get("speed_available", speed_raw is not None and pt.get("has_rmc", True)),
     )
 
 
@@ -1092,6 +1101,7 @@ class UdpGpsBridge:
         self.packets_forwarded = 0
         self.rejected_samples = 0
         self.last_sample: GpsSample | None = None
+        self.gps_fix_lost = False
 
     def start(self):
         if self.udp_receiver is not None and hasattr(self.udp_receiver, "start"):
@@ -1106,6 +1116,7 @@ class UdpGpsBridge:
         if self.udp_receiver is None:
             return []
         snap = self.udp_receiver.get_snapshot() or {}
+        self.gps_fix_lost = snap.get("status") is not None and not snap.get("valid", True)
         pt = snap.get("point")
         seq = snap.get("seq", 0)
         if pt is None or seq == self._last_seq:
@@ -1274,13 +1285,15 @@ class GpsStreamMux:
             if isinstance(map_orientation, MapOrientation)
             else MapOrientation(str(map_orientation))
         )
+        samples = self.collect_samples(dt_sec=dt_sec, sim_time_sec=sim_time_sec)
         return NavTickInput(
             dt_sec=float(dt_sec),
             sim_time_sec=float(sim_time_sec),
-            gps_samples=self.collect_samples(dt_sec=dt_sec, sim_time_sec=sim_time_sec),
+            gps_samples=samples,
             map_orientation=orient,
             zoom_level=int(zoom_level),
             pan_offset_px=(float(pan_offset_px[0]), float(pan_offset_px[1])),
+            gps_fix_lost=bool(self.use_live_gps and self.udp_bridge and self.udp_bridge.gps_fix_lost),
         )
 
 

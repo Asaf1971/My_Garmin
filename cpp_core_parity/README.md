@@ -11,7 +11,7 @@ installed, run:
 socket or connect to firmware. `HYBRID_SNAPSHOT` accepts version 1
 `NAV_RENDER_SNAPSHOT` JSON and returns a snapshot and up to five tile keys.
 The optional `page`, `recording_elapsed_sec`, `power_level`,
-`main_menu_selection`, and `clock_hhmm` fields are validated and retained;
+`main_menu_selection`, `clock_hhmm`, and `elevation_m` fields are validated and retained;
 `sim_time_sec` and optional scenario metadata are retained in the ingress
 result. When a packet clock is absent or null, ingress derives its clock from
 simulation time. The standalone hardware renderer instead uses its RTC.
@@ -28,7 +28,7 @@ also rejects duplicate tile keys and more than five keys; Python's current
 `validate_nav_solution` does not enforce those two restrictions.
 
 The C++ snapshot is still not a full implementation of Python's snapshot
-factory: elevation and boot progress are not exported, battery and charger
+factory: boot progress is not exported, battery and charger
 are not wired to hardware, and factory validation/fallback rules differ.
 The UI event guard/router, full settings/overlay interactions, and hardware
 Python-style sprite rendering are not implemented. SETTINGS activation is an
@@ -47,6 +47,10 @@ it has no fix-validity flag and must be associated with a fresh valid fix
 before use. Missing altitude is marked
 unavailable, not treated as a measured zero. The hybrid snapshot mode is used
 by the desktop UDP sender and the hybrid AMOLED firmware.
+Elevation remains unavailable until an altitude is received, then retains the
+last known altitude. Speed from RMC is held for up to three seconds across
+missing-speed samples or empty ticks; explicit no-fix clears it immediately
+when extrapolation is disabled.
 
 The standalone recorder uses GPS UTC or the RTC's fixed local offset, set by
 `NAV_RTC_UTC_OFFSET_MINUTES` (default +120). It does not apply daylight-saving

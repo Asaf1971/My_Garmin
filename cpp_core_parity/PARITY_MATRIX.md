@@ -105,7 +105,7 @@ Python references: `master:amoled_Pysim/state_machine.py`,
 | `pan_offset_px`: pair, `(0,0)` | MISMATCH | C++ uses `array<double,2>` and lacks Python snapshot-factory checks. |
 | `settings_selection`: `BRIGHTNESS` | MISMATCH | Standalone producer uses default. |
 | `page`: `str`, `"MAP"` | MATCH | Standalone supplies MAP/STATS; ingress validates both. |
-| `elevation_m`: optional, `None` | MISSING_IN_CPP | Standalone stats show `--`. |
+| `elevation_m`: optional, `None` | MATCH | C++ propagates the last available altitude; stats show `--` until available. |
 | `boot_progress`: `float`, `0` | MISMATCH | Standalone draws computed progress but snapshot does not contain it. |
 | `recording_elapsed_sec`: `float`, `0` | MATCH | Tracked in core, reset on stop/start; ingress validates `0..1e15`. |
 | `power_level`: `str`, `"NORMAL"` | MATCH | Standalone exports core power state; ingress validates enum. |
@@ -150,7 +150,7 @@ or gesture parity.
 | Center double-tap recenter | `(134,174,234,274)` | MISSING_IN_CPP |
 | BOOT | Progress and clock | MISMATCH: simplified GFX rendering. |
 | MAIN_MENU | 2x2 cards, selection, +/- and REC/PAUSE/IDLE | MISMATCH: simplified GFX icons/fonts and no physical button workflow. |
-| STATS | Elapsed, metrics and clock | MISMATCH: no elevation source; simplified rendering. |
+| STATS | Elapsed, metrics and clock | MISMATCH: simplified rendering; device layout and timing require hardware verification. |
 | MAP | Clock, dots, recenter, recording and zoom HUD | MISMATCH: simplified sprites and incomplete Python gestures/overlays. |
 | RTC `0x51`, `HH:MM`, `--:--` | Hardware-primary clock on standalone screens | MATCH for implementation; board/I2C behavior unverified. |
 | Simulation timestamp clock | `clock_hhmm_from_timestamp` | MISMATCH: packet fallback implemented; standalone deliberately uses RTC. |
