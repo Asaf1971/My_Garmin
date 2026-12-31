@@ -33,6 +33,28 @@ inline bool headingJump(double delta, double speed, uint32_t elapsed, double thr
         std::abs(std::remainder(delta, 360.0)) >= threshold;
 }
 
+class RawBearingMonitor {
+public:
+    bool update(bool valid, double bearing, double speed, uint32_t now) {
+        if (!valid) return false;
+        if (speed < kHeadingMinSpeedKmh) {
+            have_previous_ = false;
+            return false;
+        }
+        const bool jump = have_previous_ &&
+            headingJump(bearing - previous_, speed, now - previous_ms_, kRawJumpDeg);
+        previous_ = bearing;
+        previous_ms_ = now;
+        have_previous_ = true;
+        return jump;
+    }
+
+private:
+    double previous_ = 0.0;
+    uint32_t previous_ms_ = 0;
+    bool have_previous_ = false;
+};
+
 enum class Trigger : uint8_t {
     GPX_ERROR, GPS_STALL, UDP_STALL, UI_FREEZE, TOUCH_GESTURE_LATENCY,
     HEADING_JUMP, BATT_LOW, COUNT

@@ -349,6 +349,56 @@ int main() {
                           << '|' << g.hdop.value_or(-1) << '|' << g.geoid_sep_m.value_or(-999)
                           << '|' << g.utc_epoch_sec.value_or(-1) << '|' << result.has_fix;
             }
+        } else if (p[0] == "NMEA_BEARING") {
+            std::string packet;
+            for (size_t i=1; i<p.size(); ++i) packet += p[i] + "\r\n";
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            const bool ok=ingress.parse(packet,1,1,result,error);
+            std::cout << ok << '|' << bool(result.gps_sample) << '|'
+                      << (result.gps_sample && result.gps_sample->bearing_valid);
+        } else if (p[0] == "HEADING_BOUNDARY") {
+            NavigationEngine engine;
+            NavTickInput tick;
+            tick.map_orientation=p[1]=="HEAD_UP" ? MapOrientation::HEAD_UP : MapOrientation::NORTH_UP;
+            GpsSample sample;
+            sample.speed_mps=1; sample.bearing_deg=90;
+            tick.gps_samples={sample};
+            const auto first=engine.step(tick).heading_deg;
+            sample.bearing_deg=0; sample.speed_mps=0;
+            tick.gps_samples={sample};
+            const auto stopped=engine.step(tick).heading_deg;
+            sample.speed_mps=2.99/3.6;
+            tick.gps_samples={sample};
+            const auto slow=engine.step(tick).heading_deg;
+            sample.speed_mps=3.0/3.6; sample.bearing_valid=false;
+            tick.gps_samples={sample};
+            const auto missing=engine.step(tick).heading_deg;
+            sample.bearing_valid=true;
+            tick.gps_samples={sample};
+            const auto boundary=engine.step(tick).heading_deg;
+            std::cout << first << '|' << stopped << '|' << slow << '|'
+                      << missing << '|' << boundary;
+        } else if (p[0] == "HEADING_SEQUENCE") {
+            UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
+            UdpIngressResult result; std::string error;
+            NavigationEngine engine;
+            diagnostic::RawBearingMonitor monitor;
+            NavTickInput tick;
+            for (size_t i=1; i<p.size(); ++i) {
+                if (!ingress.parse(p[i],static_cast<int>(i),static_cast<double>(i),result,error) ||
+                    !result.gps_sample || !result.gps_sample->valid) {
+                    std::cout << "ERROR";
+                    break;
+                }
+                const auto& sample=*result.gps_sample;
+                const bool jump=monitor.update(sample.bearing_valid,sample.bearing_deg,
+                                               sample.speed_mps*3.6,static_cast<uint32_t>(i*500));
+                tick.gps_samples={sample};
+                const auto solution=engine.step(tick);
+                if (i>1) std::cout << '|';
+                std::cout << sample.bearing_valid << ',' << solution.heading_deg << ',' << jump;
+            }
         } else if (p[0] == "NMEA_GAIN") {
             UdpIngress ingress(UdpIngressMode::RAW_GPS_FOR_CORE);
             UdpIngressResult result; std::string error;

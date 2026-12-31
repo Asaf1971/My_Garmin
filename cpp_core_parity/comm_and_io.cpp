@@ -653,6 +653,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
     sample.source = "UDP";
     sample.seq = seq;
     sample.timestamp_sec = timestamp;
+    sample.bearing_valid = false;
     type = parts.empty() || parts[0].size() < 3 ? "" :
         parts[0].substr(parts[0].size() - 3);
     if (type == "GSA" || type == "GSV" || type == "VTG") return true;
@@ -721,6 +722,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
             return false;
         }
         sample.speed_mps *= 0.514444;
+        sample.bearing_valid = !parts[8].empty();
     } else {
         int quality, satellites;
         if (parts.size() < 10 || !nmea_integer(parts[6], 9, quality) ||
@@ -816,6 +818,7 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                         merged_sample.lon = parsed_sample.lon;
                         merged_sample.speed_mps = parsed_sample.speed_mps;
                         merged_sample.bearing_deg = parsed_sample.bearing_deg;
+                        merged_sample.bearing_valid = parsed_sample.bearing_valid;
                         merged_sample.utc_epoch_sec = parsed_sample.utc_epoch_sec;
                         have_rmc = true;
                     } else {

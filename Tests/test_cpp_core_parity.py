@@ -16,6 +16,53 @@ from cpp_core_parity import compare_core, compare_tiles, verify_comm_and_io
 
 
 class CompareCoreTests(unittest.TestCase):
+    def test_split_nmea_heading_and_raw_bearing_diagnostics(self):
+        def rmc(speed, bearing):
+            return f"$GPRMC,123456,A,3245.0000,N,03514.4000,E,{speed},{bearing},201226,,,"
+
+        gga = "$GPGGA,123456,3245.0000,N,03514.4000,E,1,08,0.9,100,M,0,M,,"
+        packets = [
+            rmc(2, 90), gga, rmc(2, 90), gga, rmc(2, 270),
+            gga, rmc(0, 0), rmc(2, 90), rmc(2, ""), gga,
+        ]
+        with tempfile.TemporaryDirectory(prefix="heading_sequence_") as tmp:
+            exe = verify_comm_and_io.build_harness(Path(tmp))
+            commands = [
+                "HEADING_SEQUENCE|" + "|".join(packets),
+                "NMEA_BEARING|" + rmc(2, 180) + "|" + gga,
+                "NMEA_BEARING|" + gga + "|" + rmc(2, 180),
+                "NMEA_BEARING|" + gga,
+                "NMEA_BEARING|" + rmc(2, "") + "|" + gga,
+                "NMEA_BEARING|$GPRMC,123456,V,,,,,,,",
+                "NMEA_BEARING|" + rmc(2, 0),
+                "NMEA_BEARING|" + rmc(2, 90) + "|" + gga.replace("123456", "123457"),
+                "HEADING_BOUNDARY|HEAD_UP",
+                "HEADING_BOUNDARY|NORTH_UP",
+            ]
+            result = subprocess.run(
+                [str(exe)], input="\n".join(commands) + "\n",
+                text=True, capture_output=True, check=True,
+            )
+        lines = result.stdout.strip().splitlines()
+        values = [entry.split(",") for entry in lines[0].split("|")]
+        self.assertEqual([int(v[0]) for v in values], [1, 0, 1, 0, 1, 0, 1, 1, 0, 0])
+        self.assertEqual([int(v[2]) for v in values], [0, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+        headings = [float(v[1]) for v in values]
+        self.assertEqual(headings[1], headings[0])
+        self.assertGreater(headings[2], headings[1])
+        self.assertEqual(headings[3], headings[2])
+        self.assertEqual(headings[5], headings[4])
+        self.assertEqual(headings[6], headings[5])
+        self.assertEqual(headings[8], headings[7])
+        self.assertEqual(headings[9], headings[8])
+        self.assertEqual(lines[1:8], ["1|1|1", "1|1|1", "1|1|0", "1|1|0",
+                                      "1|1|0", "1|1|1", "1|1|0"])
+        for line in lines[8:]:
+            first, stopped, slow, missing, boundary = map(float, line.split("|"))
+            self.assertGreater(first, 0)
+            self.assertEqual((stopped, slow, missing), (first, first, first))
+            self.assertLess(boundary, first)
+
     def test_raw_replay_harness_reports_recording_transitions_and_gap_telemetry(self):
         when = datetime(2026, 12, 30, 6, 27, 34, 123000, tzinfo=timezone.utc)
         points = [

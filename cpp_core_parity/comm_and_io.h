@@ -50,6 +50,8 @@ struct GpsSample {
     std::optional<double> utc_epoch_sec;
     std::optional<double> utc_seconds_of_day;
     bool altitude_available = true;
+    // Legacy callers provide a bearing; NMEA ingress explicitly marks missing courses.
+    bool bearing_valid = true;
 };
 
 struct NavTickInput {

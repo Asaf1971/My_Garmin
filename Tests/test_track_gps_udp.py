@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import gpxpy
 
-from amoled_Pysim.comm_and_io import GpsSample, GpxRecorder, load_track_points, validate_gps_sample
+from amoled_Pysim.comm_and_io import GpsSample, GpxRecorder, UdpGpsBridge, load_track_points, validate_gps_sample
 from amoled_Pysim.gps_udp_receiver import LiveGpsUdpReceiver, parse_nmea_sentence
 from amoled_Pysim.raw_gpx_replay import main as raw_replay_main, replay_packets
 from amoled_Pysim.track_gps_udp import _sample_when, format_gga, format_rmc
@@ -208,6 +208,7 @@ class TrackGpsUdpTests(unittest.TestCase):
         self.assertEqual(separate_snapshot["seq"], 1)
         self.assertAlmostEqual(separate_snapshot["point"]["ele"], 100.0)
         self.assertAlmostEqual(separate_snapshot["point"]["speed_mps"], 2.5, places=3)
+        self.assertTrue(separate_snapshot["point"]["bearing_valid"])
 
         reverse = LiveGpsUdpReceiver()
         reverse._process_datagram(gga + rmc)
@@ -220,6 +221,24 @@ class TrackGpsUdpTests(unittest.TestCase):
         rmc_only._process_datagram(rmc)
         rmc_only._flush_pending(force=True)
         self.assertEqual(rmc_only.get_snapshot()["seq"], 1)
+
+    def test_orphan_gga_and_rmc_without_course_do_not_publish_valid_bearing(self):
+        sample = GpsSample("GPX", 1, 0, 32.75, 35.24, speed_mps=2, bearing_deg=180)
+        when = datetime(2026, 12, 20, 12, 34, 56, tzinfo=timezone.utc)
+        receiver = LiveGpsUdpReceiver()
+        receiver._process_datagram(format_rmc(sample, when))
+        receiver._flush_pending(force=True)
+        self.assertTrue(receiver.get_snapshot()["point"]["bearing_valid"])
+        receiver._process_datagram(format_gga(sample, when))
+        receiver._flush_pending(force=True)
+        point = receiver.get_snapshot()["point"]
+        self.assertFalse(point["bearing_valid"])
+        bridge = UdpGpsBridge(receiver)
+        self.assertFalse(bridge.poll_samples(1)[0].bearing_valid)
+        no_course = "$GPRMC,123456,A,3245.0000,N,03514.4000,E,2,,201226,,,"
+        receiver._process_datagram(no_course)
+        receiver._flush_pending(force=True)
+        self.assertFalse(receiver.get_snapshot()["point"]["bearing_valid"])
 
     def test_timestamp_uses_gpx_time_or_sample_elapsed_time(self):
         sample = GpsSample(source="GPX", seq=1, timestamp_sec=3.0, lat=0.0, lon=0.0)

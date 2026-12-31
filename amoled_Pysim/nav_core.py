@@ -41,6 +41,7 @@ MAX_RAM_TILES = 5
 TICK_SECONDS = 1.0
 HEADING_SMOOTH_FACTOR = 0.18
 HEADING_JITTER_THRESHOLD_DEG = 1.0
+HEADING_MIN_SPEED_KMH = 3.0
 BOUNDARY_EPS = 1e-9
 
 # --- סף מכונת מצבי GPS תלת-מצבית וערכי ברירת מחדל ללא אות (BL-10 / BL-13) ---
@@ -573,18 +574,19 @@ class NavigationEngine:
                 if sample.altitude_available:
                     self._last_alt_m = sample.alt_m
                 self._speed_kmh = max(0.0, sample.speed_mps * 3.6)
-                if self._map_orientation == MapOrientation.HEAD_UP:
-                    self._heading_deg = damp_heading_deg(
-                        self._heading_deg,
-                        sample.bearing_deg,
-                        alpha=self.heading_alpha,
-                    )
-                else:
-                    self._heading_deg = smooth_angle_deg(
-                        self._heading_deg,
-                        sample.bearing_deg,
-                        alpha=self.heading_alpha,
-                    )
+                if sample.bearing_valid and self._speed_kmh >= HEADING_MIN_SPEED_KMH:
+                    if self._map_orientation == MapOrientation.HEAD_UP:
+                        self._heading_deg = damp_heading_deg(
+                            self._heading_deg,
+                            sample.bearing_deg,
+                            alpha=self.heading_alpha,
+                        )
+                    else:
+                        self._heading_deg = smooth_angle_deg(
+                            self._heading_deg,
+                            sample.bearing_deg,
+                            alpha=self.heading_alpha,
+                        )
 
             self._gps_lost_sec = 0.0
             self._pos_uncertainty_m = 2.0

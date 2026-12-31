@@ -173,11 +173,13 @@ NavSolution NavigationEngine::step(const NavTickInput& tick) {
                 has_alt_ = true;
             }
             speed_kmh_ = std::max(0.0, sample.speed_mps * 3.6);
-            double bearing = wrap_degrees(sample.bearing_deg);
-            if (map_orientation == MapOrientation::HEAD_UP)
-                heading_deg_ = damp_heading_deg(heading_deg_, bearing, 1.0, heading_alpha_);
-            else
-                heading_deg_ = smooth_angle_deg(heading_deg_, bearing, heading_alpha_);
+            if (sample.bearing_valid && speed_kmh_ >= kHeadingMinSpeedKmh) {
+                double bearing = wrap_degrees(sample.bearing_deg);
+                if (map_orientation == MapOrientation::HEAD_UP)
+                    heading_deg_ = damp_heading_deg(heading_deg_, bearing, 1.0, heading_alpha_);
+                else
+                    heading_deg_ = smooth_angle_deg(heading_deg_, bearing, heading_alpha_);
+            }
         }
         gps_lost_sec = 0.0;
         pos_uncertainty_m_ = 2.0;

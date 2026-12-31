@@ -160,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board-ip", required=True, help="AMOLED Wi-Fi address")
     parser.add_argument("--port", type=int, default=5005, help="Firmware UDP port")
-    parser.add_argument("--track", type=Path, default=PROJECT_ROOT / "data" / "track-000012.gpx")
+    parser.add_argument("--track", type=Path, default=PROJECT_ROOT / "data" / "track-000021.gpx")
     parser.add_argument("--steps", type=int, help="Send at most this many fixes")
     parser.add_argument("--loop", action="store_true", help="Repeat the track until interrupted")
     parser.add_argument("--sentences", type=_parse_sentences, default=("rmc", "gga"),

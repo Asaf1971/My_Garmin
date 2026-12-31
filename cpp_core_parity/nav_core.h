@@ -7,6 +7,8 @@
 
 namespace core {
 
+constexpr double kHeadingMinSpeedKmh = 3.0;
+
 double haversine_distance_m(double lat1, double lon1, double lat2, double lon2);
 double calc_bearing_deg(double lat1, double lon1, double lat2, double lon2);
 double smooth_angle_deg(double current_deg, double target_deg, double alpha);

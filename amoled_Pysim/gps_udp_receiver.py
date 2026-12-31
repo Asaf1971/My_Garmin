@@ -456,6 +456,7 @@ class LiveGpsUdpReceiver:
                 "time": parsed.get("utc_epoch_sec") if parsed.get("utc_epoch_sec") is not None else now,
                 "speed_mps": self._last_speed,
                 "bearing_deg": self._last_bearing,
+                "bearing_valid": parsed["has_rmc"] and parsed["bearing_deg"] is not None,
                 "has_rmc": parsed["has_rmc"],
                 "utc_epoch_sec": parsed.get("utc_epoch_sec"),
                 "fix_quality": parsed.get("fix_quality"),

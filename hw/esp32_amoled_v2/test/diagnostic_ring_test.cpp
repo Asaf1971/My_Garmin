@@ -19,6 +19,15 @@ int main(int argc, char** argv) {
     assert(!headingJump(90.0, 3.0, 1501, kRawJumpDeg));
     assert(!headingJump(358.0, 10.0, 100, kDisplayedJumpDeg));
     assert(headingJump(-300.0, 3.0, 1500, kDisplayedJumpDeg));
+    RawBearingMonitor bearing;
+    assert(!bearing.update(true, 90.0, 3.0, 0));
+    assert(!bearing.update(false, 0.0, 0.0, 100));
+    assert(!bearing.update(true, 90.0, 3.0, 1000));
+    assert(!bearing.update(false, 0.0, 0.0, 1100));
+    assert(bearing.update(true, 270.0, 3.0, 2000));
+    assert(!bearing.update(true, 0.0, 2.99, 2100));
+    assert(!bearing.update(true, 180.0, 3.0, 2200));
+    assert(!bearing.update(true, 0.0, 3.0, 3701));
     assert(timestampCheck(false, 0, false, 0) == TimestampCheck::MISSING);
     assert(timestampCheck(true, std::numeric_limits<double>::quiet_NaN(), false, 0) ==
            TimestampCheck::NONFINITE);

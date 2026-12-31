@@ -263,14 +263,12 @@ uint32_t diagnosticLastSampleMs = 0;
 uint32_t diagnosticLastPacketMs = 0;
 uint32_t diagnosticLastFixMs = 0;
 uint32_t diagnosticNoFixSinceMs = 0;
-uint32_t diagnosticPreviousBearingMs = 0;
-double diagnosticPreviousBearing = 0;
+diagnostic::RawBearingMonitor diagnosticBearingMonitor;
 double diagnosticPreviousHeading = 0;
 uint32_t diagnosticPreviousHeadingMs = 0;
 bool diagnosticSeenPacket = false;
 bool diagnosticSeenFix = false;
 bool diagnosticNoFix = false;
-bool diagnosticHaveBearing = false;
 bool diagnosticHaveHeading = false;
 bool diagnosticGpsStalled = false;
 bool diagnosticUdpStalled = false;
@@ -1551,13 +1549,11 @@ void acceptGpsPacket() {
     diagnosticData.lon = fix.lon;
     diagnosticData.raw_bearing_deg = fix.bearing_deg;
     diagnosticData.speed_kmh = fix.speed_mps * 3.6;
-    if (diagnosticHaveBearing && diagnostic::headingJump(
-            fix.bearing_deg - diagnosticPreviousBearing, fix.speed_mps * 3.6,
-            fixNow - diagnosticPreviousBearingMs, diagnostic::kRawJumpDeg))
+    static_assert(core::kHeadingMinSpeedKmh == diagnostic::kHeadingMinSpeedKmh,
+                  "Heading speed thresholds must match");
+    if (diagnosticBearingMonitor.update(fix.bearing_valid, fix.bearing_deg,
+                                        fix.speed_mps * 3.6, fixNow))
         diagnosticTrigger(diagnostic::Trigger::HEADING_JUMP, "raw_bearing_delta");
-    diagnosticPreviousBearing = fix.bearing_deg;
-    diagnosticPreviousBearingMs = fixNow;
-    diagnosticHaveBearing = true;
     beginRun();
     lastGpsMs = millis();
     pendingGps.push_back(*result.gps_sample);

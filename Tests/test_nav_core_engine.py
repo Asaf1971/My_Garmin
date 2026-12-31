@@ -99,6 +99,27 @@ class NavigationEngineMapOrientationTests(unittest.TestCase):
         jitter = engine.step(tick(1.0, 2.0, (gps_sample(seq=2, bearing_deg=90.5),)))
         self.assertAlmostEqual(jitter.heading_deg, 90.0)
 
+    def test_heading_holds_without_moving_valid_bearing(self):
+        for orientation in (MapOrientation.HEAD_UP, MapOrientation.NORTH_UP):
+            with self.subTest(orientation=orientation):
+                engine = nav_core.NavigationEngine(last_known_pos=(47.0, 8.0), heading_alpha=0.5)
+
+                def step(sample):
+                    return engine.step(NavTickInput(
+                        dt_sec=1.0, sim_time_sec=float(sample.seq),
+                        gps_samples=(sample,), map_orientation=orientation,
+                    )).heading_deg
+
+                first = step(gps_sample(seq=1, bearing_deg=180, speed_mps=1))
+                self.assertNotEqual(first, 0)
+                for seq, speed, valid in ((2, 0, True), (3, 2.99 / 3.6, True),
+                                           (4, 5, False)):
+                    sample = GpsSample("UDP", seq, float(seq), 47, 8,
+                                       speed_mps=speed, bearing_deg=0, bearing_valid=valid)
+                    self.assertAlmostEqual(step(sample), first)
+                next_heading = step(gps_sample(seq=5, bearing_deg=180, speed_mps=3 / 3.6))
+                self.assertNotEqual(next_heading, first)
+
 
 class NavigationEngineGpsLossTests(unittest.TestCase):
     def test_valid_fixes_reset_loss_and_dropout_transitions_keep_navigation_active(self):

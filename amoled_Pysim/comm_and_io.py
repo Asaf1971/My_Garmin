@@ -500,6 +500,7 @@ class GpsSample:
     geoid_sep_m: float | None = None
     utc_epoch_sec: float | None = None
     altitude_available: bool = True
+    bearing_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -555,6 +556,8 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
             return SampleValidationResult(False, reason=f"Invalid {name}: {value!r}")
     if not isinstance(sample.altitude_available, bool):
         return SampleValidationResult(False, reason="Invalid altitude_available")
+    if not isinstance(sample.bearing_valid, bool):
+        return SampleValidationResult(False, reason="Invalid bearing_valid")
 
     normalized = GpsSample(
         source=sample.source,
@@ -572,6 +575,7 @@ def validate_gps_sample(sample: object) -> SampleValidationResult:
         geoid_sep_m=sample.geoid_sep_m,
         utc_epoch_sec=sample.utc_epoch_sec,
         altitude_available=sample.altitude_available,
+        bearing_valid=sample.bearing_valid,
     )
     return SampleValidationResult(True, sample=normalized)
 
@@ -1056,7 +1060,7 @@ def point_dict_to_gps_sample(
     """ממיר מילון נקודת GPS (מ-UDP או GPX) ל-GpsSample (MSG-GPS-01)."""
     alt_raw = pt.get("ele", pt.get("alt_m", 0.0))
     speed_raw = pt.get("speed_mps", 0.0)
-    bearing_raw = pt.get("bearing_deg", pt.get("heading_deg", 0.0))
+    bearing_raw = pt.get("bearing_deg", pt.get("heading_deg"))
 
     return GpsSample(
         source=source,
@@ -1074,6 +1078,7 @@ def point_dict_to_gps_sample(
         geoid_sep_m=pt.get("geoid_sep_m"),
         utc_epoch_sec=pt.get("utc_epoch_sec"),
         altitude_available=bool(pt.get("has_altitude", alt_raw is not None)),
+        bearing_valid=pt.get("bearing_valid", bearing_raw is not None and pt.get("has_rmc", True)),
     )
 
 
