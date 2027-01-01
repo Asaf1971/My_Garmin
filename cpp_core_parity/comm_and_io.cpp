@@ -628,7 +628,9 @@ bool nmea_clock(const std::string& text, int& hour, int& minute, double& second)
 }
 
 bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressResult& output,
-                std::string& type, std::string& fix_time, std::string& error) {
+                std::string& type, std::string& fix_time, std::string& error,
+                bool& negative_speed) {
+    negative_speed = false;
     if (data.size() > 2048) {
         error = "NMEA datagram too large";
         return false;
@@ -739,6 +741,7 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
             return false;
         }
         sample.speed_mps *= 0.514444;
+        negative_speed = sample.speed_mps < 0;
         sample.bearing_valid = !parts[8].empty();
         sample.speed_available = !parts[7].empty();
     } else {
@@ -790,7 +793,8 @@ bool parse_nmea(const std::string& data, int seq, double timestamp, UdpIngressRe
 } // namespace
 
 bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_sec,
-                       UdpIngressResult& result, std::string& error) const {
+                       UdpIngressResult& result, std::string& error,
+                       NmeaErrorObserver observer, void* observer_context) const {
     result = UdpIngressResult{};
     error.clear();
     switch (mode_) {
@@ -812,7 +816,9 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                 if (line.find_first_not_of(" \t\r\n") == std::string::npos) continue;
                 UdpIngressResult candidate;
                 std::string type, fix_time;
-                if (parse_nmea(line, seq, timestamp_sec, candidate, type, fix_time, line_error)) {
+                bool negative_speed = false;
+                if (parse_nmea(line, seq, timestamp_sec, candidate, type, fix_time, line_error,
+                               negative_speed)) {
                     if (candidate.zda_utc_epoch_sec)
                         result.zda_utc_epoch_sec = candidate.zda_utc_epoch_sec;
                     if (!candidate.gps_sample) {
@@ -854,6 +860,11 @@ bool UdpIngress::parse(const std::string& datagram, int seq, double timestamp_se
                     }
                     merged_sample.valid = valid;
                     accepted = true;
+                } else if (observer) {
+                    const auto start = line.find_first_not_of(" \t\r\n");
+                    const bool rmc = start != std::string::npos && line.size() >= start + 6 &&
+                        line[start] == '$' && line.compare(start + 3, 3, "RMC") == 0;
+                    observer(observer_context, line_error.c_str(), rmc, negative_speed);
                 }
             }
             if (!accepted && !ignored) {

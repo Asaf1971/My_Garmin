@@ -520,7 +520,7 @@ int main() {
         } else if (p[0] == "GPX_GUARD") {
             std::FILE* file=std::tmpfile();
             nav_recording::GpxWriter writer(syncOk);
-            bool begin=file && writer.begin(duplicateFile(file));
+            bool begin=file && writer.begin(duplicateFile(file), 0x0123456789abcdefULL);
             bool first=writer.append({32,35,100,1797770096.25});
             bool duplicate=!writer.append({32,35,101,1797770096.25});
             bool backwards=!writer.append({32,35,101,1797770095});
@@ -533,7 +533,7 @@ int main() {
         } else if (p[0] == "GPX_HEX") {
             std::FILE* file=std::tmpfile();
             nav_recording::GpxWriter writer(syncOk);
-            if (!file || !writer.begin(duplicateFile(file)) || !writer.append({32.75,35.24,100,1797770096}) ||
+            if (!file || !writer.begin(duplicateFile(file), 0x0123456789abcdefULL) || !writer.append({32.75,35.24,100,1797770096}) ||
                 !writer.append({-32.5,-35.5,102,1797770096.5}) || !writer.finish() ||
                 std::fseek(file,0,SEEK_SET)!=0) {
                 std::cout << "ERROR";
@@ -548,14 +548,14 @@ int main() {
         } else if (p[0] == "GPX_ERRORS") {
             std::FILE* file=std::tmpfile();
             nav_recording::GpxWriter writer(syncFailure);
-            bool opened=file && writer.begin(duplicateFile(file));
+            bool opened=file && writer.begin(duplicateFile(file), 0x0123456789abcdefULL);
             bool first=opened && writer.append({32,35,100,100});
             bool duplicate=first && !writer.append({32,35,100,100}) &&
                 std::string(writer.errorMessage())=="non-monotonic GPX timestamp";
             bool synced=first && !writer.finish() &&
                 std::string(writer.errorMessage())=="GPX sync failed";
             if (file) std::fclose(file);
-            bool invalid=!writer.begin(-1) &&
+            bool invalid=!writer.begin(-1, 0x0123456789abcdefULL) &&
                 std::string(writer.errorMessage())=="invalid GPX file descriptor";
             std::cout << opened << '|' << duplicate << '|' << synced << '|' << invalid;
         } else if (p[0] == "ORPHAN") {
@@ -643,7 +643,7 @@ int main() {
             bool outside=!clipLine(a,b);
             std::FILE* file=std::tmpfile();
             GpxWriter writer(syncOk);
-            bool gpx=file && writer.begin(duplicateFile(file)) && writer.append({32.75,35.24,100,1797770096}) &&
+            bool gpx=file && writer.begin(duplicateFile(file), 0x0123456789abcdefULL) && writer.append({32.75,35.24,100,1797770096}) &&
                 writer.append({-32.5,-35.5,102,1797770096.5}) && writer.finish();
             std::string xml;
             if (gpx && std::fseek(file,0,SEEK_SET)==0) {
@@ -659,7 +659,7 @@ int main() {
             if (file) std::fclose(file);
             std::FILE* bad=std::tmpfile();
             GpxWriter broken(syncFailure);
-            bool failure=bad && broken.begin(duplicateFile(bad)) &&
+            bool failure=bad && broken.begin(duplicateFile(bad), 0x0123456789abcdefULL) &&
                 broken.append({32.75,35.24,100,1797770096}) && !broken.finish();
             broken.close();
             if (bad) std::fclose(bad);

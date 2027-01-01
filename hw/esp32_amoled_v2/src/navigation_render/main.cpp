@@ -8,6 +8,7 @@
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include <esp_heap_caps.h>
+#include <esp_system.h>
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
@@ -35,6 +36,7 @@
 #include "power_key_config.h"
 #include "recording_track.h"
 #include "diagnostic_ring.h"
+#include "fault_log.h"
 #include "../osm_single_tile.h"
 #if __has_include("../navigation/imoled_config.h")
 #include "../navigation/imoled_config.h"
@@ -61,6 +63,7 @@ constexpr uint32_t kBatteryPollMs = 5000;
 constexpr uint32_t kShutdownNoticeMs = 1500;
 constexpr int kFlushRows = 32;
 constexpr uint32_t kRunIdleMs = 1500;
+constexpr bool kRamFaultLogging = true;
 constexpr size_t kCacheCap = 32;
 constexpr size_t kMaxRenderTiles = 16;
 constexpr size_t kTileBytes = kTileSize * kTileSize * sizeof(uint16_t);
@@ -257,8 +260,13 @@ nav_recording::GpxWriter gpxWriter([](int descriptor) {
 bool recordingActive = false;
 bool recordingError = false;
 uint32_t nextRecordingNumber = 1;
+uint64_t recordingSessionId = 0;
 char recordingPath[56] = {};
 diagnostic::Ring diagnosticRing;
+fault_log::Log faultLog;
+fault_log::Event* faultEvents = nullptr;
+bool faultLogRetained = false;
+bool faultOverflowReported = false;
 diagnostic::Sample diagnosticData;
 uint32_t diagnosticLastSampleMs = 0;
 uint32_t diagnosticLastPacketMs = 0;
@@ -299,6 +307,7 @@ unsigned decodedRowCount = 0;
 
 void pollTouchAndSerial();
 void syncRecording();
+void flushFaultLog();
 bool readPowerRegister(uint8_t reg, uint8_t& value);
 
 void diagnosticTrackRecovery(uint32_t rejectedSeq) {
@@ -361,7 +370,56 @@ diagnostic::Sample diagnosticSnapshot() {
     return sample;
 }
 
+fault_log::Snapshot faultSnapshot() {
+    const auto& solution = navigation.last_solution;
+    fault_log::Snapshot result;
+    result.speed = static_cast<float>(solution.speed_kmh);
+    result.heading = static_cast<float>(solution.heading_deg);
+    result.altitude_available = solution.elevation_m.has_value();
+    if (result.altitude_available) result.altitude = static_cast<float>(*solution.elevation_m);
+    result.distance = static_cast<float>(recordedTrack.distanceKm());
+    result.gps = static_cast<uint8_t>(solution.gps_status);
+    result.rec = static_cast<uint8_t>(state.nav_substate);
+    return result;
+}
+
+void faultObserve(fault_log::Type type, fault_log::Reason reason, uint32_t detail = 0) {
+    faultLog.observe(type, reason, millis(), static_cast<uint8_t>(navigation.gps_status),
+                     static_cast<uint8_t>(state.nav_substate), detail);
+    if (faultLog.dropped() && !faultOverflowReported) {
+        faultOverflowReported = true;
+        Serial.println("[FAULT] ERROR RAM event buffer full; further events will be dropped");
+    }
+}
+
+void observeNmeaError(void* context, const char* error, bool rmc, bool negativeSpeed) {
+    ++*static_cast<unsigned*>(context);
+    const auto reason = negativeSpeed ? fault_log::Reason::NEGATIVE_SPEED :
+        (std::strstr(error, "checksum") ? fault_log::Reason::CHECKSUM :
+         (rmc ? fault_log::Reason::INVALID_RMC : fault_log::Reason::INVALID_NMEA));
+    faultObserve(fault_log::Type::NMEA, reason);
+}
+
 void diagnosticTrigger(diagnostic::Trigger trigger, const char* reason) {
+    if (kRamFaultLogging && trigger == diagnostic::Trigger::UDP_STALL) {
+        if (std::strcmp(reason, "stream_gap") == 0)
+            faultObserve(fault_log::Type::UDP, fault_log::Reason::GAP);
+        else if (std::strcmp(reason, "oversize_datagram") == 0)
+            faultObserve(fault_log::Type::UDP, fault_log::Reason::OVERSIZE);
+        else if (std::strcmp(reason, "incomplete_datagram") == 0)
+            faultObserve(fault_log::Type::UDP, fault_log::Reason::INCOMPLETE);
+        else if (std::strcmp(reason, "gps_backlog") == 0)
+            faultObserve(fault_log::Type::UDP, fault_log::Reason::BACKLOG);
+    } else if (kRamFaultLogging && trigger == diagnostic::Trigger::GPS_STALL) {
+        faultObserve(fault_log::Type::GPS, fault_log::Reason::IMU);
+    } else if (kRamFaultLogging && trigger == diagnostic::Trigger::UI_FREEZE &&
+               std::strcmp(reason, "render_tick_budget") == 0 &&
+               fault_log::renderFreeze(state.nav_substate == core::NavSubState::RECORDING,
+                                       diagnosticData.render_ms)) {
+        faultObserve(fault_log::Type::FREEZE, fault_log::Reason::RENDER_SLOW,
+                     diagnosticData.render_ms);
+    }
+    if (kRamFaultLogging) return;
     const auto result = diagnosticRing.trigger(trigger, reason, diagnosticSnapshot());
     if (result == diagnostic::TriggerResult::ACCEPTED) {
         Serial.printf("[DIAG] captured %s reason=%s\n", diagnostic::name(trigger), reason);
@@ -568,6 +626,10 @@ void diagnosticPoll() {
         now - diagnosticLastPacketMs >= diagnostic::kUdpStallMs) {
         diagnosticUdpStalled = true;
         diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "stream_gap");
+    }
+    if (kRamFaultLogging) {
+        faultLog.evaluate(now, faultSnapshot());
+        return;
     }
     if (now - diagnosticLastSampleMs >= diagnostic::kSampleMs) {
         diagnosticLastSampleMs = now;
@@ -1236,12 +1298,80 @@ void finishRun() {
     runActive = false;
 }
 
+void flushFaultLog() {
+    if (!faultLog.active() && !faultLogRetained) return;
+    if (faultLog.active()) {
+        faultLog.evaluate(millis(), faultSnapshot(), true);
+        faultLog.close();
+        faultLogRetained = true;
+    }
+    if (!faultLog.count() && !faultLog.contextCount() && !faultLog.dropped()) {
+        faultLogRetained = false;
+        return;
+    }
+    if (!sdReady || (!SD_MMC.exists("/logs") && !SD_MMC.mkdir("/logs"))) {
+        Serial.println("[FAULT] ERROR SD unavailable; fault log retained in RAM");
+        return;
+    }
+    char sessionId[17], path[48], temporaryPath[52], fullPath[64];
+    nav_recording::formatSessionId(faultLog.sessionId(), sessionId);
+    std::snprintf(path, sizeof(path), "/logs/fault-%s.csv", sessionId);
+    if (SD_MMC.exists(path)) {
+        Serial.printf("[FAULT] ERROR log already exists: %s; retained in RAM\n", path);
+        return;
+    }
+    std::snprintf(temporaryPath, sizeof(temporaryPath), "%s.tmp", path);
+    std::snprintf(fullPath, sizeof(fullPath), "/sdcard%s", temporaryPath);
+    const int descriptor = open(fullPath, O_WRONLY | O_CREAT | O_EXCL, 0666);
+    if (descriptor < 0) {
+        Serial.printf("[FAULT] ERROR creating fault log: %s; retained in RAM\n", std::strerror(errno));
+        return;
+    }
+    auto write = [descriptor](const char* data, size_t length) -> ssize_t {
+        ssize_t result;
+        do { result = ::write(descriptor, data, length); } while (result < 0 && errno == EINTR);
+        return result;
+    };
+    auto sync = [descriptor]() { return fsync(descriptor) == 0; };
+    auto fileSize = [descriptor](size_t& size) {
+        struct stat info;
+        if (fstat(descriptor, &info) != 0 || info.st_size < 0) return false;
+        size = static_cast<size_t>(info.st_size);
+        return true;
+    };
+    const auto result = fault_log::writeSynced(faultLog, write, sync, fileSize);
+    bool ok = result == fault_log::WriteResult::OK;
+    const char* stage = result == fault_log::WriteResult::WRITE_FAILED ? "write" :
+                        result == fault_log::WriteResult::SYNC_FAILED ? "sync" : "size verification";
+    if (close(descriptor) != 0) {
+        if (ok) stage = "close";
+        ok = false;
+    }
+    if (ok) {
+        stage = "rename";
+        ok = !SD_MMC.exists(path) && SD_MMC.rename(temporaryPath, path);
+    }
+    if (!ok) {
+        Serial.printf("[FAULT] ERROR %s for %s; retained in RAM\n", stage, path);
+        if (unlink(fullPath) != 0)
+            Serial.printf("[FAULT] ERROR removing incomplete %s: %s\n", temporaryPath, std::strerror(errno));
+        return;
+    }
+    Serial.printf("[FAULT] saved %s events=%u contexts=%u dropped=%lu\n", path,
+                  static_cast<unsigned>(faultLog.count()),
+                  static_cast<unsigned>(faultLog.contextCount()),
+                  static_cast<unsigned long>(faultLog.dropped()));
+    faultLogRetained = false;
+}
+
 void failRecording(const char* message, bool sdFailure = false) {
     Serial.printf("[GPX] ERROR %s\n", message);
     if (!gpxWriter.close()) {
         Serial.println("[GPX] ERROR closing file");
         sdFailure = true;
     }
+    faultObserve(fault_log::Type::GPX, sdFailure ? fault_log::Reason::SD_FAILURE :
+                 fault_log::Reason::RECORDING_FAILURE);
     if (recordingPath[0]) {
         if (!SD_MMC.remove(recordingPath) && SD_MMC.exists(recordingPath))
             Serial.printf("[GPX] ERROR removing incomplete file %s\n", recordingPath);
@@ -1260,11 +1390,32 @@ void failRecording(const char* message, bool sdFailure = false) {
         diagnosticTrigger(diagnostic::Trigger::GPX_ERROR, "sd_write_or_sync_failed");
     }
     diagnosticRecordingState();
-    recordedTrack.clear();
     state.stop_recording();
+    flushFaultLog();
+    recordedTrack.clear();
 }
 
 void startRecording() {
+    recordingSessionId = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    if (faultLogRetained) {
+        Serial.println("[FAULT] ERROR previous log retained; this recording is not logged");
+    } else {
+        if (!faultEvents)
+            faultEvents = static_cast<fault_log::Event*>(heap_caps_malloc(
+                fault_log::kEventCapacity * sizeof(fault_log::Event), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+        if (!faultEvents)
+            Serial.println("[FAULT] ERROR cannot allocate PSRAM; this recording is not logged");
+        else {
+            faultOverflowReported = false;
+            faultLog.start(faultEvents, fault_log::kEventCapacity, millis(), recordingSessionId);
+            if (diagnosticNoFix)
+                faultObserve(fault_log::Type::GPS, fault_log::Reason::NO_FIX);
+            else if (diagnosticSeenFix && millis() - diagnosticLastFixMs >= diagnostic::kGpsStallMs)
+                faultObserve(fault_log::Type::GPS, fault_log::Reason::IMU);
+            if (diagnosticUdpStalled)
+                faultObserve(fault_log::Type::UDP, fault_log::Reason::GAP);
+        }
+    }
     recordedTrack.clear();
     recordingActive = true;
     recordingError = false;
@@ -1309,7 +1460,7 @@ void syncRecording() {
                     failRecording("no recording filenames available");
                     return;
                 }
-                bool writeOk = gpxWriter.begin(descriptor);
+                bool writeOk = gpxWriter.begin(descriptor, recordingSessionId);
                 for (size_t i = 0; writeOk && i < recordedTrack.size(); ++i)
                     writeOk = gpxWriter.append(recordedTrack[i]);
                 if (writeOk) {
@@ -1333,13 +1484,14 @@ void syncRecording() {
                 diagnosticData.sd_write_status = 1;
                 recordingPath[0] = '\0';
             }
-            recordedTrack.clear();
             recordingError = false;
             diagnosticRecordingState();
             if (diagnosticTimestampPending) {
                 diagnosticRecoveryChanged(diagnostic::TimestampRecovery::ENDED);
                 diagnosticTimestampPending = false;
             }
+            flushFaultLog();
+            recordedTrack.clear();
         }
         return;
     }
@@ -1471,6 +1623,7 @@ void acceptGpsPacket() {
     }
     std::string error;
     core::UdpIngressResult result;
+    unsigned nmeaErrors = 0;
     if (gpsSequence >= static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         diagnosticUdpRejection(diagnostic::UdpReason::SEQUENCE_EXHAUSTED, packetLength,
                                received, buffer);
@@ -1479,8 +1632,10 @@ void acceptGpsPacket() {
     }
     const double timestamp = static_cast<double>(millis()) / 1000.0;
     if (!gpsIngress.parse(std::string(buffer, received), static_cast<int>(gpsSequence + 1),
-                          timestamp, result, error)) {
+                          timestamp, result, error, observeNmeaError, &nmeaErrors)) {
         ++rejectedGps;
+        if (!nmeaErrors)
+            faultObserve(fault_log::Type::NMEA, fault_log::Reason::INVALID_NMEA);
         diagnosticUdpRejection(diagnostic::udpReason(error.c_str()), packetLength, received, buffer);
         diagnosticTrigger(diagnostic::Trigger::UDP_STALL, "rejected_datagram");
         Serial.printf("[UDP] REJECT GPS: %s\n", error.c_str());
@@ -1495,6 +1650,8 @@ void acceptGpsPacket() {
     ++gpsSequence;
     if (!result.gps_sample->valid) {
         rtcSyncGuard.noFix();
+        if (!diagnosticNoFix)
+            faultObserve(fault_log::Type::GPS, fault_log::Reason::NO_FIX);
         if (!diagnosticNoFix) diagnosticNoFixSinceMs = millis();
         diagnosticNoFix = true;
         diagnosticData.have_fix = false;
@@ -1562,6 +1719,8 @@ void acceptGpsPacket() {
         if (recordedTrack.mergeCompanion(point, dateOrigin)) {
             // Same fix as the last buffered point, split across datagrams.
         } else if (timestampCheck != diagnostic::TimestampCheck::NONE) {
+            faultObserve(fault_log::Type::GPX, fault_log::Reason::TIMESTAMP,
+                         static_cast<uint32_t>(timestampCheck));
             if (!diagnosticTimestampPending) {
                 diagnostic::TimestampInfo info;
                 info.source = hasGpsUtc ? diagnostic::TimestampSource::GPS : diagnostic::TimestampSource::RTC;
@@ -1950,6 +2109,9 @@ void runNavigationTick() {
     const uint32_t now = millis();
     uint32_t elapsed = now - lastNavMs;
     const uint32_t speedElapsed = elapsed;
+    if (fault_log::tickFreeze(faultLog.active() && state.nav_substate == core::NavSubState::RECORDING,
+                              elapsed))
+        faultObserve(fault_log::Type::FREEZE, fault_log::Reason::TICK_GAP, elapsed);
     if (elapsed == 0 || elapsed > 2000) elapsed = kNavTickMs;
     lastNavMs = now;
     const double dt = static_cast<double>(elapsed) / 1000.0;
@@ -1967,7 +2129,11 @@ void runNavigationTick() {
     input.viewport_width = kWidth;
     input.gps_fix_lost = diagnosticNoFix;
     input.speed_elapsed_sec = static_cast<double>(speedElapsed) / 1000.0;
+    const auto previousGpsStatus = navigation.gps_status;
     const core::NavSolution solution = navigation.step(input);
+    if (solution.gps_status == core::NavGpsStatus::NAV_FAIL &&
+        solution.gps_status != previousGpsStatus && diagnosticSeenFix)
+        faultObserve(fault_log::Type::GPS, fault_log::Reason::NAV_FAIL);
     diagnosticData.gps_status = static_cast<int>(solution.gps_status);
     diagnosticData.heading_deg = solution.heading_deg;
     diagnosticData.speed_kmh = solution.speed_kmh;

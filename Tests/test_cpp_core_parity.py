@@ -289,6 +289,8 @@ class CompareCoreTests(unittest.TestCase):
         root = ET.fromstring(bytes.fromhex(lines[7]))
         ns = {"g": "http://www.topografix.com/GPX/1/1"}
         points = root.findall(".//g:trkpt", ns)
+        self.assertEqual(root.findtext("g:metadata/g:desc", namespaces=ns),
+                         "session_id=0123456789abcdef")
         self.assertEqual(root.findtext("g:trk/g:type", namespaces=ns), "cycling")
         self.assertEqual([p.findtext("g:ele", namespaces=ns) for p in points], ["100.0", "102.0"])
         self.assertEqual([p.findtext("g:time", namespaces=ns) for p in points],

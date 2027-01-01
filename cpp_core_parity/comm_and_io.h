@@ -165,10 +165,12 @@ struct UdpIngressResult {
 // Snapshot tile zoom values are indices (zoom - 11), matching nav_udp_protocol.
 class UdpIngress {
 public:
+    using NmeaErrorObserver = void (*)(void*, const char*, bool, bool);
     explicit UdpIngress(UdpIngressMode mode) : mode_(mode) {}
     void set_mode(UdpIngressMode mode) { mode_ = mode; }
     bool parse(const std::string& datagram, int seq, double timestamp_sec,
-               UdpIngressResult& result, std::string& error) const;
+               UdpIngressResult& result, std::string& error,
+               NmeaErrorObserver observer = nullptr, void* observer_context = nullptr) const;
 private:
     UdpIngressMode mode_;
 };

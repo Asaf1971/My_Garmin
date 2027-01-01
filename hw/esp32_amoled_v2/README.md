@@ -86,7 +86,7 @@ The required app sources are:
 
 - `src/navigation_render/main.cpp`
 - `src/navigation_render/rtc_clock.h`, `ui_layout.h`, `stats_screen.h`, `button_controls.h`,
-  `recording_track.h`, and `wifi_network.h`
+  `recording_track.h`, `fault_log.h`, and `wifi_network.h`
 - `src/hybrid_amoled/geometry.h` and `src/hybrid_amoled/tile_cache.h`
 - `src/osm_single_tile.cpp` and `src/osm_single_tile.h` (SD_MMC setup)
 - `cpp_core_parity/comm_and_io.cpp` and `.h`
@@ -178,6 +178,8 @@ three seconds across missing-speed fixes or empty ticks, then displays zero;
 an explicit no-fix report clears speed immediately. The stats screen displays
 the last known elevation, or `-- m` before an altitude has been received.
 The existing GPS-loss indicator may still show `IMU`, but no IMU is connected.
+Recording faults are buffered in PSRAM and written to SD after GPX finalization;
+see [DIAGNOSTICS.md](DIAGNOSTICS.md) for the format, limits and failure handling.
 
 While recording, accepted GPS fixes form a green trail buffered in PSRAM; no
 track file is written to the SD card during the session. On stop, the complete

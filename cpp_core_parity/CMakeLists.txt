@@ -18,3 +18,9 @@ add_executable(raw_replay_harness EXCLUDE_FROM_ALL
     nav_core.cpp
     state_machine.cpp
 )
+
+add_executable(fault_log_test EXCLUDE_FROM_ALL
+    ../Tests/fault_log_test.cpp
+    comm_and_io.cpp
+)
+target_include_directories(fault_log_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

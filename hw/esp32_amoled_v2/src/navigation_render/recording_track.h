@@ -185,13 +185,19 @@ inline bool clipLine(hybrid_map::Point& a, hybrid_map::Point& b) {
     return true;
 }
 
+inline void formatSessionId(uint64_t session_id, char (&output)[17]) {
+    std::snprintf(output, sizeof(output), "%08lx%08lx",
+                  static_cast<unsigned long>(session_id >> 32),
+                  static_cast<unsigned long>(session_id & UINT32_MAX));
+}
+
 class GpxWriter {
 public:
     using Sync = bool (*)(int);
 
     explicit GpxWriter(Sync sync) : sync_(sync) {}
 
-    bool begin(int descriptor) {
+    bool begin(int descriptor, uint64_t session_id) {
         error_ = nullptr;
         descriptor_ = descriptor;
         if (descriptor_ < 0) return fail("invalid GPX file descriptor");
@@ -204,9 +210,12 @@ public:
             "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
             "xsi:schemaLocation=\"http://www.topografix.com/GPX/1/1 "
             "http://www.topografix.com/GPX/1/1/gpx.xsd\">\n"
-            "  <metadata><name>Garmin AMOLED recording</name></metadata>\n"
-            "  <trk><name>Garmin AMOLED recording</name><type>cycling</type><trkseg>\n";
-        return write(header);
+            "  <metadata><name>Garmin AMOLED recording</name><desc>session_id=";
+        char sessionId[17];
+        formatSessionId(session_id, sessionId);
+        return write(header) && write(sessionId) &&
+            write("</desc></metadata>\n"
+                  "  <trk><name>Garmin AMOLED recording</name><type>cycling</type><trkseg>\n");
     }
 
     bool append(const TrackPoint& point) {

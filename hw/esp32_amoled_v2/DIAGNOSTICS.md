@@ -1,4 +1,65 @@
-# Hardware diagnostic ring buffer (BL-54)
+# Hardware fault logging
+
+The `navigation_render` firmware uses RAM-first fault logging while recording
+(including pauses). It does not persist continuous periodic telemetry. The
+legacy BL-54 capture writer described below is gated off in this mode.
+Recording failure and normal stop both finalize the GPX path before the
+fault log is written to SD.
+
+The logger records individual fault occurrences in up to 4,096 compact
+16-byte PSRAM records (64 KiB). It evaluates pending thresholds every 500 ms.
+The 21st occurrence of one fault type in a sliding 60-second window causes
+one `C` context record; after that record is created, further events of that
+type are suppressed until a new recording starts. Five context slots are
+reserved independently of the event capacity. Multiple occurrences received
+between evaluations count individually. The window uses monotonic uptime and
+continues across counter wrap.
+
+On stop, `/logs/fault-<session_id>.csv` contains the following fixed fields:
+
+The 16-digit hexadecimal session ID is generated when recording starts.
+It also appears as `session_id=<session_id>` in the GPX metadata description,
+linking the files without changing CSV rows. A failed GPX save or an empty
+recording may have no GPX file; a recording without faults has no fault CSV.
+Existing numbered fault logs do not have this identifier.
+
+```text
+kind,ms,type,gps,rec,reason,detail,speed_kmh,heading_deg,alt_m,dist_km
+```
+
+`E` lines contain a fault and leave context fields empty. `C` lines contain
+the current speed, heading, optional altitude and recorded distance. `D`
+records report the number of dropped events when the RAM cap was exceeded.
+GPS and recording states are firmware enum values. Fault types are `UDP`,
+`NMEA`, `GPS`, `GPX` and `FREEZE`; reason codes describe the specific event.
+An absent altitude is empty, not zero. Location can be inferred from some
+recorded telemetry; handle files accordingly.
+
+`FREEZE` observes a navigation tick gap of at least 1,000 ms or a render
+duration of at least 250 ms, only during active recording. A stationary
+position is not a freeze. A fully blocked main loop cannot log until it
+resumes. NMEA rejection observation includes individual sentences in a
+partially accepted datagram and distinguishes negative RMC speed. UDP gaps
+do not establish how many packets were lost before reception.
+
+Overflow and allocation failures are reported on serial. CSV creation,
+write, sync, size verification, close and rename failures are reported; the
+records are retained in RAM for retry on a subsequent recording stop. While
+an older failed log is retained, a new recording proceeds without fault
+logging and a serial error reports the gap. Sudden power loss can lose all
+unflushed records, and successful host tests do not establish device I/O
+timing or persistence. The separate end-of-GPS-run task summary remains in
+`/navigation_task_log.csv`.
+
+Run the host checks with:
+
+```powershell
+cmake -S cpp_core_parity -B cpp_core_parity\build
+cmake --build cpp_core_parity\build --config Release --target fault_log_test
+cpp_core_parity\build\Release\fault_log_test.exe
+```
+
+## Legacy BL-54 mode (not active with RAM-first fault logging)
 
 The `navigation_render` firmware samples every 250 ms when the main loop can
 run. It retains up to 18 samples, then captures the event and 10 subsequent
